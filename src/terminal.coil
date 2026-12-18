@@ -370,7 +370,7 @@
           (net/print-ip! (net/gateway-ip network))
           (serial/text! "\n"))
         (serial/text! "Network initialization failed.\n"))
-    (serial/text! "Commands: help, gpu, gpu3d, triangle, cube, xhci, xhci-bt, xhci-bt-usb, xhci-key, bt-firmware, bt-crypto, bt-connect, bt-secure, bt-passkey, bt-classic, bt-setup, radeon, radeon-psp, radeon-firmware, radeon-ring, radeon-cube, radeon-shader, gfx11, gfx11-firmware, psp13, pci-bars, paging, pages, mappings, net, dns HOST, get HOST\n")
+    (serial/text! "Commands: help, gpu, gpu3d, triangle, cube, usb, xhci, xhci-bt, xhci-bt-usb, xhci-key, bt-firmware, bt-crypto, bt-connect, bt-secure, bt-passkey, bt-classic, bt-setup, radeon, radeon-psp, radeon-firmware, radeon-ring, radeon-cube, radeon-shader, gfx11, gfx11-firmware, psp13, pci-bars, paging, pages, mappings, net, dns HOST, get HOST\n")
     (loop (serial/text! "coil> ")
       (let [length (read-line! buffer)
             command (slice::new buffer length)]
@@ -523,7 +523,7 @@
                   (serial/text! "\n"))
               (= command "") (do)
               (= command "help")
-                (serial/text! "gpu       Change the display palette\ngpu3d     Run a VirGL clear and verify GPU readback\ntriangle  Draw and verify a shaded 3D triangle\ncube      Start the rotating 3D cube\nxhci      Test the first xHCI controller\nxhci-bt   Configure the Framework Bluetooth USB device\nxhci-key  Verify a USB keyboard A report\nbt-firmware  Validate the embedded MediaTek firmware image\nbt-secure TYPE ADDRESS  Connect an LE HID device with ephemeral pairing\nbt-passkey TYPE ADDRESS  Pair by typing a code on an LE keyboard\nbt-classic 0 ADDRESS  Pair a Classic HID keyboard\nbt-setup  Discover the Framework's Bluetooth keyboard and mouse\nradeon    Check the Strix Halo PCI function and VBIOS\nnet       Show network status\ndns HOST  Resolve an IPv4 address\nget HOST  Fetch / over HTTP\n")
+                (serial/text! "gpu       Change the display palette\ngpu3d     Run a VirGL clear and verify GPU readback\ntriangle  Draw and verify a shaded 3D triangle\ncube      Start the rotating 3D cube\nusb       List the USB hubs and input devices in use\nxhci      Test the first xHCI controller\nxhci-bt   Configure the Framework Bluetooth USB device\nxhci-key  Verify a USB keyboard A report\nbt-firmware  Validate the embedded MediaTek firmware image\nbt-secure TYPE ADDRESS  Connect an LE HID device with ephemeral pairing\nbt-passkey TYPE ADDRESS  Pair by typing a code on an LE keyboard\nbt-classic 0 ADDRESS  Pair a Classic HID keyboard\nbt-setup  Discover the Framework's Bluetooth keyboard and mouse\nradeon    Check the Strix Halo PCI function and VBIOS\nnet       Show network status\ndns HOST  Resolve an IPv4 address\nget HOST  Fetch / over HTTP\n")
               (= command "gpu")
                 (if (and display-ready (desktop/toggle!))
                     (serial/text! "Display palette changed.\n")
