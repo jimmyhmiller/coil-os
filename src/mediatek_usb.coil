@@ -70,12 +70,12 @@
                                      0x20)
                                   bytes))
       (return-from :result false))
-    (for [attempt (range 0 8)]
-      (when (not (if service-input
-                     (read-owned-event! rings (hid-link) (+ bytes 512) (clock/deadline 500) true)
-                     (hci-event! rings slot endpoint (+ bytes 512))))
-        (return-from :result false))
-      (let [event (+ bytes 512)]
+    ; Any number of advertising reports can arrive ahead of the reply.
+    (let [end (clock/deadline 1000)
+          event (+ bytes 512)]
+      (while (if service-input
+                 (read-owned-event! rings (hid-link) event end true)
+                 (hci-event-until! rings slot endpoint event end))
         (when (and (= (byte-at event 0) 0x0e)
                    (>= (byte-at event 1) 4)
                    (= (byte-at event 3) (& opcode 0xff))
@@ -1012,12 +1012,15 @@
         true))))
 
 (defn read-owned-acl! [(rings (ptr Rings)) (link (ptr HidLink)) (end u64)] (-> u32)
-  (when (= (.acl-pending link) 0) (queue-acl! rings link))
-  (if (= (.acl-pending link) 0)
-      0
+  (block :result
+    (while (not (clock/expired? end))
+      (when (= (.acl-pending link) 0) (queue-acl! rings link))
+      (when (= (.acl-pending link) 0) (break))
       (let [completion (completion-until! rings 32 (.acl-pending link) end)]
         (when (!= completion 0) (set! (.acl-pending link) 0))
-        (data-length rings completion 512))))
+        (when (not (empty-packet? rings completion 512))
+          (return-from :result (data-length rings completion 512)))))
+    0))
 
 (defn read-owned-event! [(rings (ptr Rings)) (link (ptr HidLink)) (bytes u64)
                          (end u64) (protect-input bool)] (-> bool)
@@ -1041,11 +1044,14 @@
             (if (!= (& completion 0x10000) 0)
                 (let [length (data-length rings (& completion 0xffff) 512)]
                   (set! (.acl-pending link) 0)
+                  (when (empty-packet? rings completion 512) (continue))
                   (when (or (= length 0) (not (process-input! rings link length)))
                     (stop-input! link))
                   (input/service-pairing-input!))
                 (do
                   (set! (.event-pending link) 0)
+                  (when (empty-packet? rings completion (.size (field link events)))
+                    (continue))
                   (let [length (data-length rings completion (.size (field link events)))]
                     (when (= length 0)
                       (set! (.event-length link) 0)
@@ -1082,6 +1088,7 @@
                 size (if acl-input (: 512 u32) (.size (field link events)))
                 length (data-length rings (& completion 0xffff) size)]
             (if acl-input (set! (.acl-pending link) 0) (set! (.event-pending link) 0))
+            (when (empty-packet? rings completion size) (continue))
             (when (not (and (> length 0)
                             (if acl-input (process-input! rings link length)
                                 (>= (process-event! link length) 0))))

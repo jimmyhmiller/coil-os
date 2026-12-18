@@ -28,7 +28,8 @@
         completion-until!
         poll-completion!
         poll-completion-pair!
-        data-length)
+        data-length
+        empty-packet?)
 
 (const TRB-COUNT 256)
 
@@ -282,6 +283,12 @@
         (- length (.last-residual rings))
         0)))
 
+; A device ends a transfer that fills its last packet with an empty one. It
+; carries no data and is not an error.
+(defn empty-packet? [(rings (ptr Rings)) (completion u32) (length u32)] (-> bool)
+  (let [code (>> (& completion 0xffff) 8)]
+    (and (or (= code 1) (= code 13)) (= (.last-residual rings) length))))
+
 (defn transfer-data! [(rings (ptr Rings))
                       (slot u32)
                       (endpoint (ptr TransferEndpoint))
@@ -291,10 +298,14 @@
   (let [entry (submit-data! rings slot endpoint bytes length input)]
     (data-length rings (completion! rings 32 entry) length)))
 
+; Receive the next packet that carries data.
 (defn transfer-data-until! [(rings (ptr Rings)) (slot u32)
                              (endpoint (ptr TransferEndpoint)) (bytes u64)
                              (length u32) (end u64)] (-> u32)
-  (if (clock/expired? end)
-      0
-      (let [entry (submit-data! rings slot endpoint bytes length true)]
-        (data-length rings (completion-until! rings 32 entry end) length))))
+  (block :result
+    (while (not (clock/expired? end))
+      (let [entry (submit-data! rings slot endpoint bytes length true)
+            completion (completion-until! rings 32 entry end)]
+        (when (not (empty-packet? rings completion length))
+          (return-from :result (data-length rings completion length)))))
+    0))
