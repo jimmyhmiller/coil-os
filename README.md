@@ -17,8 +17,8 @@ get example.com
 
 `get` sends a plain HTTP request to port 80 and prints up to 16 KiB of the
 response. The current stack supports one request at a time on the QEMU
-network, with IPv4, initial DHCP configuration, DNS A lookups, and a small TCP
-client. It does not implement HTTPS, DHCP lease renewal, or a general TCP
+network, with IPv4, DHCP, DNS A lookups, and a small TCP
+client. It renews its DHCP lease. It does not implement HTTPS or a general TCP
 socket API. Press **Ctrl+A**, then **X** to quit QEMU.
 
 ## Try the wrapped Linux driver

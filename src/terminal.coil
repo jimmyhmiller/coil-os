@@ -347,7 +347,20 @@
                                  "Wi-Fi has no address"
                                  (wifi/status-text))
                              (if (.ready current) (net/local-ip (network)) 0)))
-    (when (.ready current) (net/service! (network)))))
+    (when (.ready current)
+      (net/service! (network))
+      (match (net/keep-lease! (network))
+        (Unchanged [] (do))
+        (Renewed [] (serial/text! "DHCP lease renewed\n"))
+        (Lost []
+          (do
+            (serial/text! "DHCP lease lost\n")
+            (debug/note! "The network took back this address")
+            (set! (.retry-at current) 0)
+            ; Wi-Fi asks again above. A wired network is asked here.
+            (set! (.ready current)
+                  (and (not (.wireless current)) (net/initialize! (network) (packet-link))))
+            (when (.ready current) (report-lease!))))))))
 
 (defn read-line! [(buffer (ptr u8)) (dma u64)] (-> i64)
   (block :read

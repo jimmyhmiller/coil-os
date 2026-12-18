@@ -5,15 +5,18 @@
 (import "serial" :as serial)
 (import "clock" :as clock)
 
-(export Network resolve! fetch! initialize! service! set-idle! print-ip! local-ip gateway-ip)
+(export Network resolve! fetch! initialize! service! LeaseChange keep-lease! set-idle! print-ip! local-ip gateway-ip)
 
 (const TIMEOUT-MS (: 2000 u64))
+(const RENEW-RETRY-MS (: 60000 u64))
 
 (defstruct Network
   [(device (ptr link/Link))
    (local u32)
    (gateway u32)
    (dns u32)
+   (renew-at u64)            ; 0 when the lease does not end
+   (expires-at u64)
    (gateway-mac (array u8 6))
    (frame (array u8 1514))
    (identifier u16)
@@ -506,7 +509,14 @@
                   (tcp! network address port next expected 0x10 0))))))))
     false))
 
-(defstruct Lease [(address u32) (gateway u32) (dns u32) (server u32) (kind u8)])
+(defstruct Lease [(address u32) (gateway u32) (dns u32) (server u32) (seconds u32) (kind u8)])
+
+; DHCP message types
+(const DISCOVER (: 1 u8))
+(const OFFER (: 2 u8))
+(const REQUEST (: 3 u8))
+(const ACK (: 5 u8))
+(const NAK (: 6 u8))
 
 (defn local-ip [(network (ptr Network))] (-> u32)
   (.local network))
@@ -514,6 +524,8 @@
 (defn gateway-ip [(network (ptr Network))] (-> u32)
   (.gateway network))
 
+; A request with a server takes up its offer. Without one, it asks any server to
+; extend the lease on the address in use.
 (defn dhcp-request! [(network (ptr Network))
                      (transaction u32)
                      (kind u8)
@@ -528,7 +540,9 @@
     (put16! udp 6 0)
     (put32! message 0 0x01010600)
     (put32! message 4 transaction)
-    (put16! message 10 0x8000)  ; request a broadcast reply before owning an address
+    (if (= (.local network) 0)
+        (put16! message 10 0x8000)  ; request a broadcast reply before owning an address
+        (put32! message 12 (.local network)))
     (for [i (range 0 6)] (put! message (+ 28 i) (link/mac (.device network) i)))
     (put32! message 236 0x63825363)
     (put! message 240 53)
@@ -539,7 +553,7 @@
     (put! message 245 1)
     (put! message 246 3)
     (put! message 247 6)
-    (if (= kind 3)
+    (if (!= server 0)
         (do
           (put16! message 248 0x3204)
           (put32! message 250 address)
@@ -567,6 +581,8 @@
                         (return-from :result false))
                       (cond (and (= option 53) (= length 1))
                               (set! (.kind lease) (byte message value))
+                            (and (= option 51) (= length 4))
+                              (set! (.seconds lease) (be32 message value))
                             (and (= option 54) (= length 4))
                               (set! (.server lease) (be32 message value))
                             (and (= option 3) (>= length 4))
@@ -576,6 +592,7 @@
                       (set! offset (+ value length))))))))
     false))
 
+; Wait for a reply of this kind, or for a refusal.
 (defn dhcp-reply! [(network (ptr Network))
                    (transaction u32)
                    (kind u8)
@@ -611,11 +628,42 @@
                     (dhcp-options! message (- (cast i64 (be16 udp 4)) 8) lease)))
             (link/release! (.device network))
             (when (and ours
-                       (= (.kind lease) kind)
-                       (!= (.address lease) 0)
-                       (!= (.server lease) 0))
+                       (or (= (.kind lease) NAK)
+                           (and (= (.kind lease) kind) (!= (.address lease) 0)
+                                (!= (.server lease) 0))))
               (return-from :result true))))))
     false))
+
+(defn hold-lease! [(network (ptr Network)) (seconds u32)] (-> void)
+  (if (or (= seconds 0) (= seconds 0xffffffff))
+      (set! (.renew-at network) 0)
+      (do
+        (set! (.renew-at network) (clock/deadline (* (cast u64 seconds) 500)))
+        (set! (.expires-at network) (clock/deadline (* (cast u64 seconds) 1000))))))
+
+(defsum LeaseChange (Unchanged) (Renewed) (Lost))
+
+(defn lose-address! [(network (ptr Network))] (-> LeaseChange)
+  (set! (.local network) 0)
+  (Lost))
+
+;;; Extend the lease when half of it has passed. After Lost, the address must not
+;;; be used: call initialize! again.
+(defn keep-lease! [(network (ptr Network))] (-> LeaseChange)
+  (if (or (= (.renew-at network) 0) (not (clock/expired? (.renew-at network))))
+      (Unchanged)
+      (let [transaction (clock/nonce)
+            (mut lease) (zeroed Lease)]
+        (cond (and (dhcp-request! network transaction REQUEST 0 0)
+                   (dhcp-reply! network transaction ACK (mut lease)))
+                (if (and (= (.kind lease) ACK) (= (.address lease) (.local network)))
+                    (do (hold-lease! network (.seconds lease)) (Renewed))
+                    (lose-address! network))
+              (clock/expired? (.expires-at network)) (lose-address! network)
+              :else
+                (do
+                  (set! (.renew-at network) (clock/deadline RENEW-RETRY-MS))
+                  (Unchanged))))))
 
 (defn configure! [(network (ptr Network))] (-> bool)
   (block :result
@@ -625,18 +673,21 @@
       (for [attempt (range 0 3)]
         (let [(mut offer) (zeroed Lease)
               (mut ack) (zeroed Lease)]
-          (when (and (dhcp-request! network transaction 1 0 0)
-                     (dhcp-reply! network transaction 2 (mut offer))
+          (when (and (dhcp-request! network transaction DISCOVER 0 0)
+                     (dhcp-reply! network transaction OFFER (mut offer))
+                     (= (.kind offer) OFFER)
                      (dhcp-request! network
                                     transaction
-                                    3
+                                    REQUEST
                                     (.address offer)
                                     (.server offer))
-                     (dhcp-reply! network transaction 5 (mut ack))
+                     (dhcp-reply! network transaction ACK (mut ack))
+                     (= (.kind ack) ACK)
                      (= (.server ack) (.server offer))
                      (= (.address ack) (.address offer))
                      (!= (.gateway ack) 0)
                      (!= (.dns ack) 0))
+            (hold-lease! network (.seconds ack))
             (set! (.local network) (.address ack))
             (set! (.gateway network) (.gateway ack))
             (set! (.dns network) (.dns ack))
