@@ -744,7 +744,7 @@
   (block :result
     (let [primary (desktop-usb)
           (mut device) (zeroed pci/Address)]
-      (when (and (.owned primary) (or (= pci-id 0) (= peer 0)))
+      (when (and (.owned primary) (= peer 0))
         (return-from :result "xHCI controller reserved for desktop input"))
       (when (not (if (= pci-id 0)
                      (pci/find-class! PORT-CONTROLLER-CLASS (mut device))
@@ -755,11 +755,13 @@
       (while true
         (let [status (probe-controller! primary (load (mut device)) dma root-port
                                         expected-usb-id keyboard-mode peer)]
-          (when (or (= pci-id 0) (= expected-usb-id 0)
+          (when (or (and (= pci-id 0) (= peer 0)) (= expected-usb-id 0)
                     (not (or (retry-bluetooth-port? status)
                              (= status "MediaTek Bluetooth adapter was not found")
                              (= status "xHCI has no assigned memory BAR")))
-                    (not (pci/find-next-device! pci-id (mut device))))
+                    (not (if (= pci-id 0)
+                             (pci/find-next-class! PORT-CONTROLLER-CLASS (mut device))
+                             (pci/find-next-device! pci-id (mut device)))))
             (return-from :result status)))))
     "MediaTek Bluetooth adapter was not found"))
 
@@ -782,7 +784,10 @@
         state (if (!= (.bluetooth-slot secondary) 0) secondary (desktop-usb))]
     (if (and (!= (.bluetooth-slot state) 0) (btusb/transport-active?))
         (connect-owned-bluetooth! state 3 0x07170e8d peer)
-        (probe-on! dma 0x15881022 3 0x07170e8d 0 peer))))
+        ; Without the Framework's controller, look for the adapter on each one.
+        (let [(mut device) (zeroed pci/Address)
+              framework (pci/find-device! 0x15881022 (mut device))]
+          (probe-on! dma (if framework 0x15881022 0) 3 0x07170e8d 0 peer)))))
 
 (defn start-input! [(dma u64)] (-> bool)
   (block :result

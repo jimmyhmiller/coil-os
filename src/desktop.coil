@@ -24,6 +24,8 @@
         show-radeon-diagnostics!
         show-collector-status!
         take-native-rotation!
+        take-pairing-request!
+        offer-pairing!
         start-cube!
         show-bluetooth-status!)
 
@@ -53,6 +55,8 @@
    (length i64)
    (native-cube u64)
    (native-rotation bool)
+   (pairing-requested bool)
+   (pairing-available bool)
    (native-status (slice u8))
    (native-initializing bool)
    (radeon-resources (slice u8))
@@ -301,6 +305,10 @@
                             3
                             (& color 0xffffff)))))
           (rectangle! pixels (- width 80) 17 52 24 (& (.gpu-color desktop) 0xffffff))))
+    (when (and (.pairing-available desktop)
+               (= (.passkey desktop) input/NO-PASSKEY)
+               (= (& (xhci/bluetooth-input-kind) 2) 0))
+      (label! pixels 28 48 "F2 PAIR MOUSE" 0x00e5eee9))
     (when (and (= (.passkey desktop) input/NO-PASSKEY)
                (or (= (xhci/bluetooth-input-kind) 3)
                    (> (len (.bluetooth-status desktop)) 0)))
@@ -469,6 +477,7 @@
         y (.window-y desktop)]
     (case usage
       0x3a (do (set! (.diagnostics desktop) (not (.diagnostics desktop))) true)
+      0x3b (do (set! (.pairing-requested desktop) true) false)
       0x3c
         (if (or (= (.native-cube desktop) 0) (!= (.native-status desktop) ""))
             false
@@ -630,6 +639,15 @@
       (set! (.native-status desktop) "")
       (set! (.native-initializing desktop) false)
       (render! desktop))))
+
+(defn offer-pairing! [] (-> void)
+  (set! (.pairing-available (state)) true))
+
+(defn take-pairing-request! [] (-> bool)
+  (let [desktop (state)
+        pending (.pairing-requested desktop)]
+    (set! (.pairing-requested desktop) false)
+    pending))
 
 (defn take-native-rotation! [] (-> bool)
   (let [desktop (state)

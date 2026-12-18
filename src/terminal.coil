@@ -264,17 +264,23 @@
   (let [status (xhci/probe-bluetooth-peer! (+ dma 28672) peer)]
     (serial/text! status)
     (serial/text! "\n")
+    (debug/record! status)
     (desktop/show-bluetooth-status! status)))
 
+; A working wired keyboard leaves only the mouse to find.
 (defn setup-bluetooth! [(dma u64)] (-> void)
-  (connect-bluetooth! dma le/SETUP-FLAG))
+  (connect-bluetooth! dma
+                      (if (or (wired/keyboard-active?) (desktop/input-ready?))
+                          (| le/SETUP-FLAG le/MOUSE-FLAG)
+                          le/SETUP-FLAG)))
 
-(defn read-line! [(buffer (ptr u8))] (-> i64)
+(defn read-line! [(buffer (ptr u8)) (dma u64)] (-> i64)
   (block :read
     (let [(mut length) 0]
       (while true
         (while (not (serial/ready?))
           (when (xhci/service-ports!) (desktop/refresh!))
+          (when (desktop/take-pairing-request!) (setup-bluetooth! dma))
           (desktop/poll!)
           (when (or (desktop/take-native-rotation!) (native-gfx/frame-due?))
             (let [status (native-gfx/redraw!)]
@@ -338,6 +344,9 @@
             :else (serial/text! "Desktop ready: USB boot mouse\n")))
     (when (and timed interactive)
       (amd-wait/install! (fnptr-of poll-during-radeon!)))
+    (when (and timed interactive
+               (= (btusb/firmware-status) "MT7925 firmware image validated"))
+      (desktop/offer-pairing!))
     (when (or native-radeon framework)
       (debug/record! (display/description))
       (desktop/refresh!))
@@ -372,7 +381,7 @@
         (serial/text! "Network initialization failed.\n"))
     (serial/text! "Commands: help, gpu, gpu3d, triangle, cube, usb, xhci, xhci-bt, xhci-bt-usb, xhci-key, bt-firmware, bt-crypto, bt-connect, bt-secure, bt-passkey, bt-classic, bt-setup, radeon, radeon-psp, radeon-firmware, radeon-ring, radeon-cube, radeon-shader, gfx11, gfx11-firmware, psp13, pci-bars, paging, pages, mappings, net, dns HOST, get HOST\n")
     (loop (serial/text! "coil> ")
-      (let [length (read-line! buffer)
+      (let [length (read-line! buffer dma)
             command (slice::new buffer length)]
         (cond (and (> length 11) (= (slice::new buffer 11) "live-probe "))
                 (serial/text! (if (install-serial-probe! (slice::new (index buffer 11) (- length 11)))

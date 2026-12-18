@@ -137,13 +137,17 @@ a public LE peer. Use `1` for a random address. `bt-secure` uses encrypted
 ephemeral LE pairing, and `bt-passkey` displays a passkey to type on an LE
 keyboard. An accepted Boot HID or relative Report Protocol mouse can feed
 the desktop until disconnect. QEMU tests synthetic keyboard and mouse
-reports, link separation and pointer release. On the Framework, the desktop setup searches for a Magic Keyboard using
-Bluetooth Classic HID and an MX Master 3S using LE HID. Put each device in
-pairing mode when prompted. The first scan runs even when wired input is
-available. If the desktop is still missing either input type, it retries
-discovery after 15 seconds. Press F2 or click the pairing
-control to search immediately. The pairing exchanges still need
-tests with live peripherals. Bonds are ephemeral.
+reports, link separation and pointer release. When the image embeds MediaTek
+firmware, press F2 on the desktop to pair. With a wired keyboard this searches
+30 seconds for an MX Master 3S over LE HID. Otherwise it first searches for a
+Magic Keyboard over Bluetooth Classic HID. Put the device in pairing mode when
+prompted. `bt-setup` starts the same search from the serial terminal. Bonds
+are ephemeral.
+
+To test with the real adapter in QEMU on the Framework, add
+`-device qemu-xhci,id=bt -device usb-host,bus=bt.0,vendorid=0x0e8d,productid=0x0717`.
+Do not pass the adapter's PCI controller to a guest: it stays unusable until
+the host restarts.
 
 `radeon` reads the Radeon register window, ATOM VBIOS, IP discovery table,
 framebuffer aperture, and firmware reservation. `psp13` checks Linux-derived

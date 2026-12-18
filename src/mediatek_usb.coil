@@ -2196,10 +2196,12 @@
       (set! (.live-enabled link) true)
       "Bluetooth live probe available")))
 
-(defn setup-pairing! [(rings (ptr Rings)) (link (ptr HidLink))] (-> (slice u8))
+; SETUP-FLAG alone looks for both devices. With MOUSE-FLAG, only the mouse.
+(defn setup-pairing! [(rings (ptr Rings)) (link (ptr HidLink)) (mouse-only bool)]
+  (-> (slice u8))
   (let [(mut keyboard-status) "Magic Keyboard was not found"
         (mut mouse-status) "MX Master 3S was not found"]
-    (when (= (& (input-kind) 1) 0)
+    (when (and (not mouse-only) (= (& (input-kind) 1) 0))
       (input/show-passkey! input/SEARCH-KEYBOARD)
       (serial/text! "Searching for Magic Keyboard in pairing mode\n")
       (let [cached (.peer (classic-bond))]
@@ -2223,7 +2225,8 @@
           (set! mouse-status (connect-peer! rings (.slot link) (field link control) (field link events)
                              (field link incoming) (field link outgoing) (.bytes link) cached false))))
       (when (= (& (input-kind) 2) 0)
-        (let [peer (discover-le-peer! rings link "MX Master 3S" (zeroed (slice u8)) 12000)]
+        (let [peer (discover-le-peer! rings link "MX Master 3S" (zeroed (slice u8))
+                                      (if mouse-only 30000 12000))]
           (when (!= peer 0)
             (set! mouse-status
             (connect-peer! rings (.slot link) (field link control) (field link events)
@@ -2235,8 +2238,9 @@
     (case (input-kind)
       3 "Bluetooth keyboard and mouse connected"
       1 mouse-status
-      2 keyboard-status
-      (cond (!= keyboard-status "Magic Keyboard was not found") keyboard-status
+      2 (if mouse-only mouse-status keyboard-status)
+      (cond mouse-only mouse-status
+            (!= keyboard-status "Magic Keyboard was not found") keyboard-status
             (!= mouse-status "MX Master 3S was not found") mouse-status
             :else "Magic Keyboard and MX Master 3S were not found"))))
 
@@ -2258,7 +2262,8 @@
     (cond (not (.running link)) "Bluetooth controller transport unavailable"
           (= peer le/DEBUG-FLAG) (debug-advertise! rings link)
           (= (input-kind) 3) "Bluetooth keyboard and mouse are already connected"
-          (= peer le/SETUP-FLAG) (setup-pairing! rings link)
+          (!= (& peer le/SETUP-FLAG) 0)
+            (setup-pairing! rings link (!= (& peer le/MOUSE-FLAG) 0))
           (= (& peer le/SECURE-FLAG) 0) "Use bt-secure, bt-passkey, or bt-classic for another device"
           :else
             (connect-peer! rings (.slot link) (field link control) (field link events)
@@ -2293,13 +2298,13 @@
         (return-from :result "An MT7925 firmware image is required"))
       (when (not (initialize-mediatek! rings slot control bytes image))
         (return-from :result "MediaTek MT7925 firmware initialization failed")))
-    (when (or (= peer le/SETUP-FLAG) (= peer le/DEBUG-FLAG))
+    (when (or (!= (& peer le/SETUP-FLAG) 0) (= peer le/DEBUG-FLAG))
       (let [error (initialize-hci! rings slot control events bytes)]
         (when (!= error "") (return-from :result error)))
       (remember-transport! slot control events acl-in acl-out bytes stream)
       (let [result (if (= peer le/DEBUG-FLAG)
                        (debug-advertise! rings (hid-link))
-                       (setup-pairing! rings (hid-link)))]
+                       (setup-pairing! rings (hid-link) (!= (& peer le/MOUSE-FLAG) 0)))]
         (when (not (transport-active?))
           (release-input-transfers! rings))
         (return-from :result result)))
