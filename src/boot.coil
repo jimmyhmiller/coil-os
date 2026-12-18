@@ -221,11 +221,10 @@
           (when (if direct (not (paging/writable-identity? page)) (paging/mapped? page))
             (return-from :result 0))))
       ; Firmware maps this memory uncached, which is far too slow to redraw.
-      (paging/enable-write-combining!)
-      (let [mapped (mapping/map-framebuffer! first pages)]
-        (cond (!= mapped 0) (+ mapped offset)
-              direct physical
-              :else 0)))))
+      (if direct
+          (do (mapping/write-combine-identity! first pages) physical)
+          (let [mapped (mapping/map-framebuffer! first pages)]
+            (if (= mapped 0) 0 (+ mapped offset)))))))
 
 (defn show-boot-marker [(screen Framebuffer) (pixels (ptr u32))] (-> void)
   (let [(mut y) (: 0 u64)]
@@ -298,6 +297,7 @@
                                                       descriptor-size
                                                       descriptor-version)
                                   (pci/report-devices!)
+                                  (paging/enable-write-combining!)
                                   (let [native-display (graphics/initialize!)
                                         physical (cast u64 (.pixels screen))
                                         address (if native-display (: 0 u64)

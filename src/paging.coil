@@ -2,7 +2,7 @@
 (import "coil.primitive" :as primitive)
 (import "coil.cc" :as cc)
 
-(export identity-mapped? writable-identity? executable? identity-cache-index mapped? cr3 cr4 invalidate! flush! set-root! pat enable-write-combining! FRAME-MASK)
+(export identity-mapped? writable-identity? executable? identity-cache-index mapped-cache-index mapped? cr3 cr4 invalidate! flush! set-root! pat enable-write-combining! FRAME-MASK)
 
 (const FRAME-MASK (: 0x000ffffffffff000 u64))
 
@@ -55,6 +55,9 @@
 
 (defn identity-cache-index [(address u64)] (-> u64)
   (cache-slot address true true false))
+
+(defn mapped-cache-index [(address u64)] (-> u64)
+  (cache-slot address false false false))
 
 (defn mapped? [(address u64)] (-> bool)
   (!= (cache-slot address false false false) 8))

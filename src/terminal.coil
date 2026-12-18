@@ -260,17 +260,6 @@
   (let [(mut device) (zeroed pci/Address)]
     (pci/find-device! 0x15881022 (mut device))))
 
-(defn decimal! [(value u64)] (-> void)
-  (when (>= value 10) (decimal! (/ value 10)))
-  (serial/write! (cast u8 (+ 48 (% value 10)))))
-
-(defn frame-time! [] (-> void)
-  (let [start (clock/microseconds)]
-    (for [i (range 0 20)] (desktop/refresh!))
-    (serial/text! "Average redraw: ")
-    (decimal! (/ (- (clock/microseconds) start) 20))
-    (serial/text! " us\n")))
-
 (defn connect-bluetooth! [(dma u64) (peer u64)] (-> void)
   (let [status (xhci/probe-bluetooth-peer! (+ dma 28672) peer)]
     (serial/text! status)
@@ -364,7 +353,9 @@
     (when (or native-radeon framework)
       (debug/record! (display/description))
       (desktop/refresh!))
-    (when native-radeon (radeon-probe! 5))
+    (when native-radeon
+      (radeon-probe! 5)
+      (debug/note! (desktop/frame-timing!)))
     (when framework
       (desktop/show-collector-status! "Starting Bluetooth diagnostic collector")
       (let [status (xhci/probe-bluetooth-peer! (+ dma 28672) le/DEBUG-FLAG)]
@@ -445,6 +436,9 @@
                   (serial/text! (if (display/verify-swap!)
                                     "Display swap frames verified\n"
                                     "Display swap frames failed\n"))
+                  (serial/text! (if (mapping/verify-write-combining!)
+                                    "Write-combining pages verified\n"
+                                    "Write-combining pages failed\n"))
                   (serial/text! (if (pci/verify-resizable-bar!)
                                     "PCI Resizable BAR decode verified\n"
                                     "PCI Resizable BAR decode failed\n"))
@@ -497,7 +491,9 @@
               (= command "bt-firmware")
                 (do (serial/text! (btusb/firmware-status)) (serial/text! "\n"))
               (= command "usb") (wired/print!)
-              (= command "frame") (if timed (frame-time!) (serial/text! "ACPI timer unavailable\n"))
+              (= command "frame") (do
+                  (serial/text! (if timed (desktop/frame-timing!) "ACPI timer unavailable"))
+                  (serial/text! "\n"))
               (= command "xhci-key")
                 (do
                   (serial/text! (if timed

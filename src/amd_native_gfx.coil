@@ -13,6 +13,7 @@
 (import "amd-vm-hub" :as hub)
 (import "amd-vram" :as vram)
 (import "bluetooth-debug" :as debug)
+(import "display" :as display)
 (import "linux-gfx11" :as gfx)
 (import "physical-memory" :as memory)
 (import "dma-cache" :as cache)
@@ -85,12 +86,19 @@
   (let [queue (cube-queue)]
     (and (.available queue) (not (.paused queue)) (clock/expired? (.next-frame queue)))))
 
+(defn note-duration! [(label (slice u8)) (elapsed u64)] (-> void)
+  (let [out (cast (ptr u8) (primitive/alloc-static (array u8 64)))
+        number (display/append-text! out 0 label)
+        unit (display/append-number! out number (cast i64 elapsed))]
+    (debug/note! (slice::new out (display/append-text! out unit " us")))))
+
 (defn redraw! [] (-> (slice u8))
   (let [queue (cube-queue)
         registers (.registers queue)]
     (if (not (.available queue))
         "Radeon redraw is unavailable"
         (let [phase (% (+ (.phase queue) 1) cube/FRAMES-PER-TURN)
+              start (clock/microseconds)
               packets (field queue packets)
               mm-before (hub/fault-sample! (.window registers) (.words registers) (.memory-hub queue))
               gfx-before (hub/fault-sample! (.window registers) (.words registers) (.graphics-hub queue))
@@ -110,7 +118,8 @@
                 (set! (.next-frame queue) (clock/deadline 40))
                 (when (and (= phase 0) (not (.completed-turn queue)))
                   (set! (.completed-turn queue) true)
-                  (debug/note! "Radeon cube completed a full turn")))
+                  (debug/note! "Radeon cube completed a full turn")
+                  (note-duration! "Radeon cube frame took " (- (clock/microseconds) start))))
               (set! (.available queue) false))
           status))))
 
@@ -432,7 +441,7 @@
                        (Some [r] r))]
           (let [status (initialize-and-test! mmio words cp mmhub gfxhub hdp table doorbells aperture placement memory bytes scratch render)]
             (when render
-              (debug/note! (scanout/start! mmio words table hdp aperture front reserved-size
+              (debug/note! (scanout/start! mmio words table hdp aperture bar bar-size front reserved-size
                                            memory (+ (.table-bytes placement) 4096))))
             (psp-device/release-window! memory)
             status))))))

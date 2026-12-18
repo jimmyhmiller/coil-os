@@ -43,19 +43,23 @@
     (store! (index out (+ start length)) (: 10 u8))
     (+ start length 1)))
 
+; Append a line, dropping the oldest lines if there is no room.
+(defn append-bounded! [(out (ptr u8)) (length i64) (capacity i64) (message (slice u8))] (-> i64)
+  (let [end (+ length (len message) 1)
+        (mut first) 0]
+    (when (> end capacity)
+      (set! first (- end capacity))
+      (while (and (< first length) (!= (load (index out (- first 1))) 10))
+        (set! first (+ first 1)))
+      (for [i (range 0 (- length first))]
+        (store! (index out i) (load (index out (+ first i))))))
+    (append-line! out (- length first) message)))
+
 (defn record! [(message (slice u8))] (-> void)
   (when (and (> (len message) 0) (< (len message) 4096))
-    (let [state (screen-log)
-          out (cast (ptr u8) (field state bytes))
-          (mut first) 0]
-      (when (> (+ (.length state) (len message) 1) 4096)
-        (set! first (- (+ (.length state) (len message) 1) 4096))
-        (while (and (< first (.length state)) (!= (load (index out (- first 1))) 10))
-          (set! first (+ first 1)))
-        (set! (.length state) (- (.length state) first))
-        (for [i (range 0 (.length state))]
-          (store! (index out i) (load (index out (+ first i))))))
-      (set! (.length state) (append-line! out (.length state) message))
+    (let [state (screen-log)]
+      (set! (.length state)
+            (append-bounded! (cast (ptr u8) (field state bytes)) (.length state) 4096 message))
       (set! (.revision state) (+ (.revision state) 1)))))
 
 (defn history [] (-> (slice u8))
@@ -67,13 +71,10 @@
 
 (defn note! [(message (slice u8))] (-> void)
   (record! message)
-  (let [state (log)
-        out (cast (ptr u8) (field state bytes))
-        length (len message)]
-    (when (and (> length 0) (< length 512))
-      (when (> (+ (.length state) length 1) 512)
-        (set! (.length state) 0))
-      (set! (.length state) (append-line! out (.length state) message)))))
+  (when (and (> (len message) 0) (< (len message) 512))
+    (let [state (log)]
+      (set! (.length state)
+            (append-bounded! (cast (ptr u8) (field state bytes)) (.length state) 512 message)))))
 
 (defn snapshot [] (-> (slice u8))
   (let [state (log)]

@@ -29,7 +29,8 @@
         take-pairing-request!
         offer-pairing!
         start-cube!
-        show-bluetooth-status!)
+        show-bluetooth-status!
+        frame-timing!)
 
 (const CARD-WIDTH 500)
 
@@ -233,7 +234,7 @@
                       (index source (+ (* row native-cube/WIDTH) column)))]
           (rectangle! pixels (+ x (* column 2)) (+ y (* row 2)) 2 2 (& color 0xffffff)))))))
 
-(defn render-desktop! [(desktop (ptr Desktop))] (-> bool)
+(defn compose-desktop! [(desktop (ptr Desktop))] (-> void)
   (let [pixels (display/back-buffer)
         x (.window-x desktop)
         y (.window-y desktop)
@@ -361,8 +362,7 @@
         (label! pixels (+ left 24) (+ top 51) (slice::new text 6) ink)
         (label! pixels (+ left 24) (+ top 81) "THEN PRESS ENTER" ink)))
     (when (or (.input-ready desktop) (wired/mouse-active?) (!= (& (xhci/bluetooth-input-kind) 2) 0))
-      (cursor! pixels (.cursor-x desktop) (.cursor-y desktop)))
-    (display/flip!)))
+      (cursor! pixels (.cursor-x desktop) (.cursor-y desktop)))))
 
 (const MAX-DIAGNOSTIC-ROWS 128)
 
@@ -389,7 +389,7 @@
                               (load (index (mut counts) slot)))
                   0x00e5eee9))))))
 
-(defn render-diagnostics! [(desktop (ptr Desktop))] (-> bool)
+(defn compose-diagnostics! [(desktop (ptr Desktop))] (-> void)
   (let [pixels (display/back-buffer)
         status (.native-status desktop)
         collector (.collector-status desktop)
@@ -407,12 +407,15 @@
       (when (!= cube 0)
         (label! pixels side 122 "RADEON 3D" 0x0077d8bb)
         (native-cube! pixels cube side (cube-y desktop))))
-    (set! (.diagnostic-revision desktop) (debug/revision))
-    (display/flip!)))
+    (set! (.diagnostic-revision desktop) (debug/revision))))
+
+(defn compose! [(desktop (ptr Desktop))] (-> void)
+  (if (.diagnostics desktop) (compose-diagnostics! desktop) (compose-desktop! desktop)))
 
 (defn render! [(desktop (ptr Desktop))] (-> bool)
   (set! (.stale desktop) false)
-  (if (.diagnostics desktop) (render-diagnostics! desktop) (render-desktop! desktop)))
+  (compose! desktop)
+  (display/flip!))
 
 ; Draw at most one frame per display refresh. Input that arrives while the
 ; last frame is waiting to be shown is drawn together in the next one.
@@ -669,6 +672,15 @@
         pending (.native-rotation desktop)]
     (set! (.native-rotation desktop) false)
     pending))
+
+; Redraw once. The time to draw leaves out the copy and any wait for a swap.
+(defn frame-timing! [] (-> (slice u8))
+  (let [desktop (state)
+        start (clock/microseconds)]
+    (compose! desktop)
+    (let [drawn (- (clock/microseconds) start)]
+      (display/flip!)
+      (display/describe-timing drawn))))
 
 (defn show-native-paused! [(paused bool)] (-> void)
   (set! (.native-paused (state)) paused)

@@ -110,7 +110,8 @@
 
 ; Returns what happened. Any refusal leaves the firmware's framebuffer shown.
 (defn start! [(window (ptr u32)) (words u64) (table (slice u8)) (hdp hub/HdpRegisters)
-              (aperture vram/Aperture) (front vram/Range) (reserved u64)
+              (aperture vram/Aperture) (bar u64) (bar-size u64)
+              (front vram/Range) (reserved u64)
               (scratch psp-device/Scratch) (scratch-size u64)] (-> (slice u8))
   (block :result
     (let [scanout (state)]
@@ -138,9 +139,13 @@
             high (<< (+ (cast u64 (& (read window (+ base FB-TOP)) 0xffffff)) 1) 24)
             _ (when (or (< (.gpu second) low) (> (+ (.gpu second) bytes) high))
                 (return-from :result "Display swap unavailable: second framebuffer outside display memory"))
-            pixels (mapping/map-framebuffer! (.physical second) (/ bytes 4096))]
-        (when (= pixels 0)
-          (return-from :result "Display swap unavailable: second framebuffer not mapped"))
+            ; Reach it through the same PCI window as the firmware's framebuffer.
+            offset (- (.gpu second) (.gpu-start aperture))
+            _ (when (or (= bar 0) (> offset bar-size) (> bytes (- bar-size offset)))
+                (return-from :result "Display swap unavailable: second framebuffer outside the PCI window"))
+            pixels (+ bar offset)]
+        (when (not (mapping/write-combine-identity! pixels (/ bytes 4096)))
+          (return-from :result "Display swap unavailable: second framebuffer is not write-combining"))
         (set! (.window scanout) window)
         (set! (.pipe scanout) pipe)
         (set! (.hdp scanout) hdp)
@@ -150,7 +155,6 @@
         (write! window (+ pipe FLIP-CONTROL)
                 (& (read window (+ pipe FLIP-CONTROL)) (^ FLIP-IMMEDIATE 0xffffffff)))
         (when (not (display/enable-swap! (cast (ptr u32) pixels) (fnptr-of show!) (fnptr-of poll!)))
-          (mapping/unmap! pixels)
           (return-from :result "Display swap unavailable: no memory for a second frame"))
         (set! (.active scanout) true)
         "Display swaps at vertical blank"))))

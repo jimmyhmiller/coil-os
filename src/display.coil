@@ -5,6 +5,8 @@
 (import "linux-cirrus" :as cirrus)
 (import "physical-memory" :as memory)
 (import "paging" :as paging)
+(import "clock" :as clock)
+(import "physical-mapping" :as mapping)
 
 (export MINIMUM-WIDTH
         MINIMUM-HEIGHT
@@ -30,6 +32,10 @@
         SWAP-FAILED
         enable-swap!
         frame-ready?
+        update-time
+        append-text!
+        append-number!
+        describe-timing
         verify-swap!)
 
 ; The desktop layout needs at least this much room. The QEMU Bochs and Cirrus
@@ -190,14 +196,33 @@
   ; The driver reports a failure if a swap takes too long.
   (while (not (frame-ready?)) (do))
   (let [swapping (.active (swap))
-        hidden (if swapping (.hidden (swap)) 0)]
+        hidden (if swapping (.hidden (swap)) 0)
+        start (clock/microseconds)]
     (update-framebuffer! (framebuffer hidden) source columns rows stride)
+    (store! (update-time) (- (clock/microseconds) start))
     (when swapping
       (if (call-ptr (.show (swap)) (cast u32 hidden))
           (set! (.hidden (swap)) (- 1 hidden))
           (do
             (stop-swapping!)
             (update-framebuffer! (framebuffer 0) source columns rows stride))))))
+
+; Microseconds spent copying the last frame to the framebuffer.
+(defn update-time [] (-> (ptr u64))
+  (primitive/alloc-static u64))
+
+; One line for the log: where frames go, and how long the last one took.
+(defn describe-timing [(compose u64)] (-> (slice u8))
+  (let [out (cast (ptr u8) (primitive/alloc-static (array u8 128)))
+        shared (cast u64 (.pixels (framebuffer 0)))
+        kind (append-text! out 0
+               (cond (= shared 0) "Emulated display, draw "
+                     (mapping/write-combined? shared) "Framebuffer write-combining, draw "
+                     :else "Framebuffer not write-combining, draw "))
+        drawn (append-number! out kind (cast i64 compose))
+        middle (append-text! out drawn " us, copy ")
+        copied (append-number! out middle (cast i64 (load (update-time))))]
+    (slice::new out (append-text! out copied " us"))))
 
 (defn scanout-stride [] (-> i64)
   (match (load (backend))

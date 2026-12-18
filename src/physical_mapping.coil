@@ -2,8 +2,9 @@
 (import "coil.primitive" :as primitive)
 (import "paging" :as paging)
 (import "physical-memory" :as memory)
+(import "dma-cache" :as cache)
 
-(export reserve-mmio-window! map-route uncached-identity-range? map! map-failure map-framebuffer! map-code-page! unmap! verify!)
+(export reserve-mmio-window! map-route uncached-identity-range? map! map-failure map-framebuffer! write-combine-identity! write-combined? map-code-page! unmap! verify! verify-write-combining!)
 
 (const PAGE (: 4096 u64))
 
@@ -391,6 +392,105 @@
 ; memory when the PAT has no write-combining entry.
 (defn map-framebuffer! [(physical u64) (pages u64)] (-> u64)
   (map! physical pages (framebuffer-cache-type (paging/pat))))
+
+; Marks an entry whose table was allocated here. The CPU ignores this bit.
+(const OWNED (: 0x200 u64))
+
+; Return a child table that may be edited, replacing the firmware's table or
+; large page with an equivalent copy. The parent must already be ours.
+(defn editable-child! [(table u64) (position u64) (shift u64)] (-> u64)
+  (let [value (get-entry table position)
+        large (!= (& value 0x80) 0)]
+    (cond (not (present? value)) 0
+          (and (not large) (!= (& value OWNED) 0)) (& value paging/FRAME-MASK)
+          :else
+            (let [child (new-table!)]
+              (when (!= child 0)
+                (if (not large)
+                    (do
+                      (copy-table! (& value paging/FRAME-MASK) child)
+                      (set-entry! table position
+                                  (| child OWNED (& value (^ paging/FRAME-MASK 0xffffffffffffffff)))))
+                    (let [within (- (<< (: 1 u64) shift) 1)
+                          step (<< (: 1 u64) (- shift 9))
+                          frame (& value paging/FRAME-MASK (^ within 0xffffffffffffffff))
+                          ; Bit 12 selects the PAT entry in a large page, bit 7 in a small one.
+                          flags (& value 0xfff0000000000f7f)
+                          pat-bit (& (>> value 12) 1)
+                          leaf (| flags (if (= shift 21) (<< pat-bit 7) (| 0x80 (<< pat-bit 12))))]
+                      (for [i (range 0 512)]
+                        (set-entry! child (cast u64 i) (| (+ frame (* (cast u64 i) step)) leaf)))
+                      (set-entry! table position (| child OWNED 3 (& value 4))))))
+              child))))
+
+; The table holding the small-page entry for an identity-mapped address.
+(defn editable-page-table! [(address u64)] (-> u64)
+  (block :result
+    (when (= (top-directory!) 0) (return-from :result 0))
+    (let [(mut table) (.physical (owned-root))
+          (mut shift) (if (!= (& (paging/cr4) 0x1000) 0) (: 48 u64) (: 39 u64))]
+      (while (> shift 12)
+        (set! table (editable-child! table (& (>> address shift) 511) shift))
+        (when (= table 0) (return-from :result 0))
+        (set! shift (- shift 9)))
+      table)))
+
+; Make existing identity-mapped device pages write-combining. Firmware may
+; fill every top-level slot, which leaves no address for a second mapping.
+; The pages must be uncached now, so no cached copies need writing back.
+(defn write-combine-identity! [(physical u64) (pages u64)] (-> bool)
+  (block :result
+    (let [cache (cache-index 1)]
+      (when (or (= cache 8) (= pages 0) (!= (& physical (- PAGE 1)) 0))
+        (return-from :result false))
+      (for [i (range 0 (cast i64 pages))]
+        (when (not (paging/writable-identity? (+ physical (* (cast u64 i) PAGE))))
+          (return-from :result false)))
+      (let [(mut table) (: 0 u64)
+            (mut complete) true]
+        (for [i (range 0 (cast i64 pages))]
+          (let [address (+ physical (* (cast u64 i) PAGE))
+                position (& (>> address 12) 511)]
+            (when (or (= i 0) (= position 0))
+              (set! table (editable-page-table! address))
+              (when (= table 0) (set! complete false) (break)))
+            (set-entry! table position
+                        (| (& (get-entry table position) 0xffffffffffffff67)
+                           (cache-flags cache false)))))
+        (paging/flush!)
+        complete))))
+
+(defn write-combined? [(address u64)] (-> bool)
+  (let [slot (paging/mapped-cache-index address)]
+    (and (!= slot 8) (= (cast u8 (>> (paging/pat) (* slot 8))) 1))))
+
+(defn word [(address u64)] (-> (ptr u64))
+  (cast (ptr u64) address))
+
+; Check on RAM that the split keeps contents, neighbors and attributes.
+(defn verify-write-combining! [] (-> bool)
+  (let [physical (memory/allocate! 1536 HUGE 0x100000000)]
+    (if (= physical 0)
+        false
+        (let [first (+ physical (* 100 PAGE))
+              last (+ first (* 899 PAGE))
+              before (paging/identity-cache-index physical)]
+          (for [i (range 0 1536)]
+            (primitive/volatile-store! (word (+ physical (* (cast u64 i) PAGE))) (cast u64 (+ i 7))))
+          (cache/synchronize! first (* 900 PAGE))
+          (let [(mut valid) (and (write-combine-identity! first 900)
+                                 (write-combined? first)
+                                 (write-combined? last)
+                                 (= (paging/identity-cache-index (- first PAGE)) before)
+                                 (= (paging/identity-cache-index (+ last PAGE)) before)
+                                 (write-combine-identity! first 900))]
+            (for [i (range 0 1536)]
+              (let [address (+ physical (* (cast u64 i) PAGE))]
+                (when (or (not (paging/writable-identity? address))
+                          (!= (primitive/volatile-load u64 (word address)) (cast u64 (+ i 7))))
+                  (set! valid false))))
+            ; The pages stay write-combining, so they are not returned.
+            valid)))))
 
 (defn unmap! [(address u64)] (-> bool)
   (block :result
