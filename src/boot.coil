@@ -11,6 +11,8 @@
 (import "terminal" :as terminal)
 (import "xhci" :as xhci)
 (import "live-probe" :as live-probe)
+(import "linux-wifi" :as linux-wifi)
+(import "wifi" :as wifi)
 
 (export-c [efi-main :as "efi_main"]
           [map-driver-io! :as "coil_ioremap"]
@@ -382,6 +384,53 @@
                           (return-from :result (Some screen))))))))))))
       (current-framebuffer graphics))))
 
+(defstruct LoadedImage [(through-system-table (array u64 3)) (device u64)])
+
+(defstruct FileSystem
+  [(revision u64)
+   (open-volume (fnptr (cc/NativeCc::C) [(ptr FileSystem) (ptr (ptr File))] u64))])
+
+(defstruct File
+  [(revision u64)
+   (open (fnptr (cc/NativeCc::C) [(ptr File) (ptr (ptr File)) (ptr u16) u64 u64] u64))
+   (close (fnptr (cc/NativeCc::C) [(ptr File)] u64))
+   (delete u64)
+   (read (fnptr (cc/NativeCc::C) [(ptr File) (ptr u64) (ptr u8)] u64))])
+
+(defn protocol [(services (ptr BootServices)) (handle u64) (guid Guid)] (-> u64)
+  (let [(mut wanted) guid
+        (mut found) (cast (ptr PciIo) 0)]
+    (if (= (call-ptr (.handle-protocol services) handle (mut wanted) (mut found)) 0)
+        (cast u64 found)
+        0)))
+
+; Read the network's name and key from the volume this program came from.
+; tools/write_wifi_key.sh puts the file there.
+(defn read-wifi-key! [(services (ptr BootServices)) (image u64)] (-> void)
+  (block :done
+    (let [loaded (protocol services image
+                           (Guid :first 0x5b1b31a1 :second 0x9562 :third 0x11d2
+                                 :tail 0x3b7269c9a0003f8e))]
+      (when (= loaded 0) (return-from :done (do)))
+      (let [volume (protocol services (.device (cast (ptr LoadedImage) loaded))
+                             (Guid :first 0x964e5b22 :second 0x6459 :third 0x11d2
+                                   :tail 0x3b7269c9a000398e))
+            (mut root) (cast (ptr File) 0)
+            (mut file) (cast (ptr File) 0)
+            (mut path) (: [#\\ #\W #\I #\F #\I #\. #\K #\E #\Y 0] (array u16 10))
+            (mut contents) (zeroed (array u8 wifi/KEY-FILE-BYTES))
+            (mut size) (cast u64 wifi/KEY-FILE-BYTES)]
+        (when (= volume 0) (return-from :done (do)))
+        (let [system (cast (ptr FileSystem) volume)]
+          (when (!= (call-ptr (.open-volume system) system (mut root)) 0)
+            (return-from :done (do))))
+        (when (= (call-ptr (.open root) root (mut file) (cast (ptr u16) (mut path)) 1 0) 0)
+          (when (= (call-ptr (.read file) file (mut size) (cast (ptr u8) (mut contents))) 0)
+            (wifi/use-key! (slice::new (cast (ptr u8) (mut contents)) (cast i64 size))))
+          (call-ptr (.close file) file))
+        (call-ptr (.close root) root)))
+    (do)))
+
 (defn efi-main [(image u64) (system-table (ptr SystemTable))] (-> u64)
   (discover-platform! system-table)
   (block
@@ -416,6 +465,12 @@
             (let [(mut probe-pages) (: 0 u64)]
               (when (= (call-ptr (.allocate-pages services) 0 LOADER-CODE 2 (mut probe-pages)) 0)
                 (live-probe/reserve! probe-pages)))
+            (let [(mut pages) (: 0 u64)
+                  count (linux-wifi/image-pages)]
+              (when (and (> count 0)
+                         (= (call-ptr (.allocate-pages services) 0 LOADER-CODE count (mut pages)) 0))
+                (linux-wifi/reserve! pages)))
+            (read-wifi-key! services image)
             ; Ethernet, GPU and USB use disjoint DMA pages below 4 GiB.
             (exit-firmware image
                            services

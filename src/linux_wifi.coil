@@ -1,0 +1,255 @@
+;;; Linux's MT7925 Wi-Fi driver, mac80211 and cfg80211, built by
+;;; drivers/linux/mt7925 as one image. This loads it and calls it.
+(module linux-wifi)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as primitive)
+(import "bluetooth-debug" :as debug)
+(import "clock" :as clock)
+(import "paging" :as paging)
+(import "pci" :as pci)
+(import "physical-mapping" :as mapping)
+(import "physical-memory" :as memory)
+(import "serial" :as serial)
+
+(export Status Network image-pages reserve! present? start! failure run! status! network!
+        scan! connect! disconnect! key! authorize! send! receive! release! random! element!
+        STARTING READY SCANNING CONNECTING ASSOCIATED CONNECTED FAILED STOPPED)
+
+(const CARD (: 0x071714c3 u32))
+(const MEMORY-PAGES (: 8192 u64))        ; 32 MiB. The driver uses about 6.
+(const MAGIC (: 0x3149464957494f43 u64)) ; "COIWIFI1"
+
+; enum station_state in kernel/station.h
+(const STARTING (: 0 u32))
+(const READY (: 1 u32))
+(const SCANNING (: 2 u32))
+(const CONNECTING (: 3 u32))
+(const ASSOCIATED (: 4 u32))
+(const CONNECTED (: 5 u32))
+(const FAILED (: 6 u32))
+(const STOPPED (: 7 u32))
+
+(extern image-data :cc (cc/NativeCc::C) :as "coil_wifi_image_data" [] (-> (ptr u8)))
+(extern image-size :cc (cc/NativeCc::C) :as "coil_wifi_image_size" [] (-> u32))
+(extern patch-data :cc (cc/NativeCc::C) :as "coil_wifi_patch_data" [] (-> (ptr u8)))
+(extern patch-size :cc (cc/NativeCc::C) :as "coil_wifi_patch_size" [] (-> u32))
+(extern program-data :cc (cc/NativeCc::C) :as "coil_wifi_program_data" [] (-> (ptr u8)))
+(extern program-size :cc (cc/NativeCc::C) :as "coil_wifi_program_size" [] (-> u32))
+
+; struct wifi_host in kernel/host.h
+(defstruct Host
+  [(memory u64)
+   (memory-bytes u64)
+   (registers u64)
+   (registers-bytes u64)
+   (config-read (fnptr (cc/NativeCc::C) [u32] u32))
+   (config-write (fnptr (cc/NativeCc::C) [u32 u32] void))
+   (microseconds (fnptr (cc/NativeCc::C) [] u64))
+   (log (fnptr (cc/NativeCc::C) [(ptr u8) u64] void))
+   (patch (ptr u8))
+   (program (ptr u8))
+   (patch-bytes u64)
+   (program-bytes u64)])
+
+; struct station_status in kernel/station.h
+(defstruct Status
+  [(state u32)
+   (error u32)
+   (association u32)
+   (scans u32)
+   (networks u32)
+   (frequency u32)
+   (signal i32)
+   (address (array u8 6))
+   (access-point (array u8 6))])
+
+; struct station_network in kernel/station.h
+(defstruct Network
+  [(name (array u8 32))
+   (name-bytes u32)
+   (frequency u32)
+   (signal i32)
+   (security u32)
+   (access-point (array u8 6))
+   (unused (array u8 2))])
+
+; struct wifi_calls in kernel/entry.c
+(defstruct Calls
+  [(run (fnptr (cc/NativeCc::C) [u64] void))
+   (status (fnptr (cc/NativeCc::C) [(ptr Status)] void))
+   (network (fnptr (cc/NativeCc::C) [u32 (ptr Network)] bool))
+   (scan (fnptr (cc/NativeCc::C) [] bool))
+   (connect (fnptr (cc/NativeCc::C) [(ptr u8) u64] bool))
+   (disconnect (fnptr (cc/NativeCc::C) [] bool))
+   (key (fnptr (cc/NativeCc::C) [bool u32 (ptr u8) (ptr u8)] bool))
+   (authorize (fnptr (cc/NativeCc::C) [] bool))
+   (send (fnptr (cc/NativeCc::C) [(ptr u8) u64] bool))
+   (receive (fnptr (cc/NativeCc::C) [(ptr u64)] (ptr u8)))
+   (release (fnptr (cc/NativeCc::C) [] void))
+   (random (fnptr (cc/NativeCc::C) [(ptr u8) u64] void))
+   (element (fnptr (cc/NativeCc::C) [(ptr u8) u64] u64))])
+
+(defstruct Driver
+  [(pages u64)
+   (card pci/Address)
+   (calls Calls)
+   (running bool)
+   (failure (slice u8))])
+
+(defn driver [] (-> (ptr Driver))
+  (primitive/alloc-static Driver))
+
+(defn read-config :cc (cc/NativeCc::C) [(offset u32)] (-> u32)
+  (let [card (.card (driver))]
+    (pci/config-read (.bus card) (.slot card) (.function card) offset)))
+
+(defn write-config! :cc (cc/NativeCc::C) [(offset u32) (value u32)] (-> void)
+  (let [card (.card (driver))]
+    (pci/config-write! (.bus card) (.slot card) (.function card) offset value)))
+
+(defn microseconds :cc (cc/NativeCc::C) [] (-> u64)
+  (clock/microseconds))
+
+(defn log! :cc (cc/NativeCc::C) [(text (ptr u8)) (bytes u64)] (-> void)
+  (let [line (slice::new text (cast i64 bytes))]
+    (serial/text! line)
+    (serial/text! "\n")
+    (debug/record! line)))
+
+(defn image-word [(number i64)] (-> u64)
+  (load (index (cast (ptr u64) (image-data)) number)))
+
+;;; Pages of executable memory to pass to reserve! before leaving UEFI, or 0
+;;; when this build has no Wi-Fi driver.
+(defn image-pages [] (-> u64)
+  (if (or (< (image-size) 4096) (!= (image-word 1) MAGIC))
+      0
+      (/ (+ (image-word 2) 4095) 4096)))
+
+(defn reserve! [(pages u64)] (-> void)
+  (set! (.pages (driver)) pages))
+
+(defn present? [] (-> bool)
+  (let [(mut card) (zeroed pci/Address)]
+    (pci/find-device! CARD (mut card))))
+
+(defn failure [] (-> (slice u8))
+  (.failure (driver)))
+
+(defn fail! [(reason (slice u8))] (-> bool)
+  (set! (.failure (driver)) reason)
+  false)
+
+(defn map-registers [(base u64) (bytes u64)] (-> u64)
+  (if (mapping/uncached-identity-range? base (/ bytes 4096))
+      base
+      (mapping/map! base (/ bytes 4096) 0)))
+
+(defn executable-range? [(base u64) (pages u64)] (-> bool)
+  (block :result
+    (for [i (range 0 (cast i64 pages))]
+      (let [page (+ base (* (cast u64 i) 4096))]
+        (when (not (and (paging/writable-identity? page) (paging/executable? page)))
+          (return-from :result false))))
+    true))
+
+(defn load-image! [(base u64)] (-> void)
+  (let [out (cast (ptr u8) base)
+        source (image-data)
+        size (cast i64 (image-size))]
+    (for [i (range 0 size)] (store! (index out i) (load (index source i))))
+    (for [i (range size (cast i64 (* (image-pages) 4096)))]
+      (store! (index out i) (: 0 u8)))))
+
+;;; Load the image and start the driver. It runs from run!.
+(defn start! [] (-> bool)
+  (block :result
+    (let [state (driver)
+          (mut card) (zeroed pci/Address)
+          pages (.pages state)
+          bytes (: 0x200000 u64)]
+      (cond (not (pci/find-device! CARD (mut card)))
+              (return-from :result (fail! "No MT7925 Wi-Fi card"))
+            (or (= (image-pages) 0) (= (patch-size) 0) (= (program-size) 0))
+              (return-from :result (fail! "This build has no Wi-Fi driver or firmware"))
+            (= pages 0)
+              (return-from :result (fail! "No memory for the Wi-Fi driver"))
+            (not (executable-range? pages (image-pages)))
+              (return-from :result (fail! "Wi-Fi driver memory is not executable")))
+      (set! (.card state) card)
+      (let [base (pci/memory-bar card 0)
+            registers (if (= base 0) 0 (map-registers base bytes))
+            pool (memory/allocate! MEMORY-PAGES 4096 0x100000000)
+            start (cast (fnptr (cc/NativeCc::C) [(ptr Host) (ptr Calls)] bool) (cast (ptr u8) pages))
+            (mut host)
+              (Host :memory pool :memory-bytes (* MEMORY-PAGES 4096)
+                    :registers registers :registers-bytes bytes
+                    :config-read (fnptr-of read-config) :config-write (fnptr-of write-config!)
+                    :microseconds (fnptr-of microseconds) :log (fnptr-of log!)
+                    :patch (patch-data) :program (program-data)
+                    :patch-bytes (cast u64 (patch-size)) :program-bytes (cast u64 (program-size)))]
+        (when (= registers 0) (return-from :result (fail! "Wi-Fi registers could not be mapped")))
+        (when (= pool 0) (return-from :result (fail! "No memory below 4 GiB for Wi-Fi")))
+        (load-image! pages)
+        (when (not (call-ptr start (mut host) (cast (ptr Calls) (field state calls))))
+          (return-from :result (fail! "The Wi-Fi driver image did not start")))
+        (set! (.running state) true)
+        true))))
+
+(defn calls [] (-> (ptr Calls))
+  (cast (ptr Calls) (field (driver) calls)))
+
+;;; Let the driver work for up to this many microseconds. It returns at once
+;;; when it is waiting.
+(defn run! [(duration u64)] (-> void)
+  (when (.running (driver))
+    (call-ptr (.run (calls)) (+ (clock/microseconds) duration))))
+
+(defn status! [(out (ptr Status))] (-> void)
+  (if (.running (driver))
+      (call-ptr (.status (calls)) out)
+      (do
+        (store! out (zeroed Status))
+        (set! (.state out) STOPPED))))
+
+(defn network! [(number u32) (out (ptr Network))] (-> bool)
+  (and (.running (driver)) (call-ptr (.network (calls)) number out)))
+
+(defn scan! [] (-> bool)
+  (and (.running (driver)) (call-ptr (.scan (calls)))))
+
+(defn connect! [(name (slice u8))] (-> bool)
+  (and (.running (driver))
+       (call-ptr (.connect (calls)) (slice::data name) (cast u64 (len name)))))
+
+(defn disconnect! [] (-> bool)
+  (and (.running (driver)) (call-ptr (.disconnect (calls)))))
+
+(defn key! [(pairwise bool) (number u32) (key (ptr u8)) (sequence (ptr u8))] (-> bool)
+  (and (.running (driver)) (call-ptr (.key (calls)) pairwise number key sequence)))
+
+(defn authorize! [] (-> bool)
+  (and (.running (driver)) (call-ptr (.authorize (calls)))))
+
+(defn send! [(frame (ptr u8)) (bytes i64)] (-> bool)
+  (and (.running (driver)) (call-ptr (.send (calls)) frame (cast u64 bytes))))
+
+;;; The next received frame, valid until release!, or null.
+(defn receive! [(bytes (ptr i64))] (-> (ptr u8))
+  (if (.running (driver))
+      (let [(mut length) (: 0 u64)
+            frame (call-ptr (.receive (calls)) (mut length))]
+        (store! bytes (cast i64 length))
+        frame)
+      (cast (ptr u8) 0)))
+
+(defn release! [] (-> void)
+  (when (.running (driver)) (call-ptr (.release (calls)))))
+
+(defn random! [(out (ptr u8)) (bytes i64)] (-> void)
+  (when (.running (driver)) (call-ptr (.random (calls)) out (cast u64 bytes))))
+
+(defn element! [(out (ptr u8)) (capacity i64)] (-> i64)
+  (if (.running (driver))
+      (cast i64 (call-ptr (.element (calls)) out (cast u64 capacity)))
+      0))

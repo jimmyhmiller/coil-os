@@ -1,0 +1,373 @@
+;;; The client's side of the WPA2-PSK handshake (IEEE 802.11i, AES-CCMP).
+;;;
+;;; The access point and this computer prove to each other that they know the
+;;; network key, and agree on keys for this connection. Nothing here touches
+;;; the card: receive! takes a frame and says what to send and install.
+(module wpa)
+(import "coil.primitive" :as primitive)
+(import "wpa-crypto" :as crypto)
+
+(export Supplicant Action start! receive! pairwise-key group-key group-index
+        group-sequence reply reply-bytes KEY-BYTES verify!)
+
+(const KEY-BYTES 32)
+(const HEADER 14)         ; Ethernet
+(const KEY-FRAME 99)      ; EAPOL header and key descriptor, before the key data
+(const MAX-ELEMENT 64)
+(const MAX-DATA 512)
+
+; Positions in the EAPOL frame
+(const INFO 5)
+(const REPLAY 9)
+(const NONCE 17)
+(const SEQUENCE 65)
+(const MIC 81)
+(const DATA-LENGTH 97)
+
+; Key information bits
+(const VERSION-AES (: 0x0002 u16))
+(const PAIRWISE (: 0x0008 u16))
+(const INSTALL (: 0x0040 u16))
+(const ACK (: 0x0080 u16))
+(const HAS-MIC (: 0x0100 u16))
+(const SECURE (: 0x0200 u16))
+(const FAILURE (: 0x0c00 u16)) ; error and request
+(const ENCRYPTED (: 0x1000 u16))
+
+(defstruct Supplicant
+  [(network-key (array u8 32))
+   (local (array u8 6))
+   (peer (array u8 6))
+   (ours (array u8 32))            ; nonces
+   (theirs (array u8 32))
+   (keys (array u8 48))            ; confirmation, encryption, traffic
+   (advertised (array u8 64))      ; the access point's security element
+   (advertised-bytes i64)
+   (has-keys bool)
+   (installed bool)
+   (replay u64)
+   (replay-known bool)
+   (group (array u8 16))
+   (group-number u32)
+   (sequence (array u8 8))
+   (reply (array u8 160))
+   (reply-length i64)])
+
+;;; What to do after receive!. Send the reply first, then install keys.
+(defsum Action
+  (Nothing)
+  (Reply)
+  (InstallAll)
+  (InstallGroup)
+  (Reject [(reason String)]))
+
+(defn pairwise-key [(s (ptr Supplicant))] (-> (ptr u8))
+  (index (cast (ptr u8) (field s keys)) 32))
+
+(defn group-key [(s (ptr Supplicant))] (-> (ptr u8))
+  (cast (ptr u8) (field s group)))
+
+(defn group-index [(s (ptr Supplicant))] (-> u32)
+  (.group-number s))
+
+(defn group-sequence [(s (ptr Supplicant))] (-> (ptr u8))
+  (cast (ptr u8) (field s sequence)))
+
+(defn reply [(s (ptr Supplicant))] (-> (ptr u8))
+  (cast (ptr u8) (field s reply)))
+
+(defn reply-bytes [(s (ptr Supplicant))] (-> i64)
+  (.reply-length s))
+
+; The element that station.c sends when it joins. Message 2 must repeat it.
+(defn our-element [] (-> (slice u8))
+  (slice::new (cast (ptr u8) (primitive/alloc-static (array u8 22)
+    [48 20 1 0  0x00 0x0f 0xac 4  1 0 0x00 0x0f 0xac 4  1 0 0x00 0x0f 0xac 2  0 0])) 22))
+
+(defn byte [(bytes (ptr u8)) (at i64)] (-> u8)
+  (load (index bytes at)))
+
+(defn be [(bytes (ptr u8)) (at i64) (count i64)] (-> u64)
+  (let [(mut value) (: 0 u64)]
+    (for [i (range 0 count)]
+      (set! value (| (<< value 8) (cast u64 (byte bytes (+ at i))))))
+    value))
+
+(defn put! [(bytes (ptr u8)) (at i64) (count i64) (value u64)] (-> void)
+  (for [i (range 0 count)]
+    (store! (index bytes (+ at i))
+            (cast u8 (>> value (cast u64 (* (- count i 1) 8)))))))
+
+(defn zero! [(bytes (ptr u8)) (count i64)] (-> void)
+  (for [i (range 0 count)] (store! (index bytes i) (: 0 u8))))
+
+;;; Begin with a new association. `random` is 32 fresh random bytes and
+;;; `advertised` is the security element from the access point's beacon.
+(defn start! [(s (ptr Supplicant)) (network-key (ptr u8)) (local (ptr u8)) (peer (ptr u8))
+              (random (ptr u8)) (advertised (slice u8))] (-> bool)
+  (store! s (zeroed Supplicant))
+  (if (or (= (len advertised) 0) (> (len advertised) MAX-ELEMENT))
+      false
+      (do
+        (crypto/copy! (cast (ptr u8) (field s network-key)) network-key KEY-BYTES)
+        (crypto/copy! (cast (ptr u8) (field s local)) local 6)
+        (crypto/copy! (cast (ptr u8) (field s peer)) peer 6)
+        (crypto/copy! (cast (ptr u8) (field s ours)) random 32)
+        (crypto/copy! (cast (ptr u8) (field s advertised)) (slice::data advertised) (len advertised))
+        (set! (.advertised-bytes s) (len advertised))
+        true)))
+
+(defn smaller? [(a (ptr u8)) (b (ptr u8)) (count i64)] (-> bool)
+  (block :result
+    (for [i (range 0 count)]
+      (when (!= (byte a i) (byte b i))
+        (return-from :result (< (byte a i) (byte b i)))))
+    true))
+
+(defn put-ordered! [(out (ptr u8)) (a (ptr u8)) (b (ptr u8)) (count i64)] (-> void)
+  (let [first (smaller? a b count)]
+    (crypto/copy! out (if first a b) count)
+    (crypto/copy! (index out count) (if first b a) count)))
+
+(defn derive-keys! [(s (ptr Supplicant)) (nonce (ptr u8)) (out (ptr u8))] (-> bool)
+  (let [(mut context) (zeroed (array u8 76))
+        bytes (cast (ptr u8) (mut context))]
+    (put-ordered! bytes (cast (ptr u8) (field s peer)) (cast (ptr u8) (field s local)) 6)
+    (put-ordered! (index bytes 12) nonce (cast (ptr u8) (field s ours)) 32)
+    (crypto/expand! (cast (ptr u8) (field s network-key)) KEY-BYTES "Pairwise key expansion"
+                    bytes 76 out 48)))
+
+(defn write-mic! [(s (ptr Supplicant)) (eapol (ptr u8)) (count i64) (out (ptr u8))] (-> bool)
+  (let [(mut digest) (zeroed (array u8 20))]
+    (if (crypto/hmac! (cast (ptr u8) (field s keys)) 16 eapol count eapol 0
+                      (cast (ptr u8) (mut digest)))
+        (do (crypto/copy! out (cast (ptr u8) (mut digest)) 16) true)
+        false)))
+
+(defn mic-right? [(s (ptr Supplicant)) (eapol (ptr u8)) (count i64)] (-> bool)
+  (let [(mut given) (zeroed (array u8 16))
+        (mut expected) (zeroed (array u8 16))
+        sent (cast (ptr u8) (mut given))]
+    ; The code covers the frame with the code itself as zeros.
+    (crypto/copy! sent (index eapol MIC) 16)
+    (zero! (index eapol MIC) 16)
+    (let [made (write-mic! s eapol count (cast (ptr u8) (mut expected)))]
+      (crypto/copy! (index eapol MIC) sent 16)
+      (and made (crypto/equal? sent (cast (ptr u8) (mut expected)) 16)))))
+
+(defn make-reply! [(s (ptr Supplicant)) (request (ptr u8)) (info u16) (nonce bool)
+                   (data (slice u8))] (-> bool)
+  (let [frame (reply s)
+        eapol (index frame HEADER)
+        count (+ KEY-FRAME (len data))]
+    (zero! frame 160)
+    (crypto/copy! frame (cast (ptr u8) (field s peer)) 6)
+    (crypto/copy! (index frame 6) (cast (ptr u8) (field s local)) 6)
+    (put! frame 12 2 0x888e)
+    (put! eapol 0 2 0x0103)
+    (put! eapol 2 2 (cast u64 (- count 4)))
+    (put! eapol 4 1 2)
+    (put! eapol INFO 2 (cast u64 (| info VERSION-AES HAS-MIC)))
+    (crypto/copy! (index eapol REPLAY) (index request REPLAY) 8)
+    (when nonce (crypto/copy! (index eapol NONCE) (cast (ptr u8) (field s ours)) 32))
+    (put! eapol DATA-LENGTH 2 (cast u64 (len data)))
+    (crypto/copy! (index eapol KEY-FRAME) (slice::data data) (len data))
+    (set! (.reply-length s) (+ HEADER count))
+    (write-mic! s eapol count (index eapol MIC))))
+
+(defstruct KeyData [(element-right bool) (group i64) (number u32)])
+
+; Find the security element and the group key in decrypted key data.
+(defn read-key-data [(s (ptr Supplicant)) (data (ptr u8)) (count i64)] (-> KeyData)
+  (let [(mut found) (zeroed KeyData)
+        (mut at) 0]
+    (while (<= (+ at 2) count)
+      (let [kind (byte data at)
+            size (cast i64 (byte data (+ at 1)))
+            end (+ at 2 size)]
+        (when (or (> end count) (and (= kind 0xdd) (= size 0))) (break)) ; padding
+        (cond (= kind 48)
+                (when (and (= (+ size 2) (.advertised-bytes s))
+                           (crypto/equal? (index data at) (cast (ptr u8) (field s advertised))
+                                          (+ size 2)))
+                  (set! (.element-right found) true))
+              (and (= kind 0xdd) (= size 22) (= (be data (+ at 2) 4) 0x000fac01))
+                (do
+                  (set! (.number found) (cast u32 (& (byte data (+ at 6)) 3)))
+                  (set! (.group found) (+ at 8))))
+        (set! at end)))
+    found))
+
+; True when this is a different group key, which must be installed. The same
+; key again must not be: that would reset its packet counter.
+(defn take-group! [(s (ptr Supplicant)) (key (ptr u8)) (number u32) (sequence (ptr u8))] (-> bool)
+  (if (and (= (.group-number s) number) (crypto/equal? (group-key s) key 16))
+      false
+      (do
+        (crypto/copy! (group-key s) key 16)
+        (crypto/copy! (group-sequence s) sequence 8)
+        (set! (.group-number s) number)
+        true)))
+
+(defn first-message! [(s (ptr Supplicant)) (eapol (ptr u8))] (-> Action)
+  (let [nonce (index eapol NONCE)]
+    (if (and (.installed s) (crypto/equal? nonce (cast (ptr u8) (field s theirs)) 32))
+        (Nothing)                       ; a late repeat of a finished handshake
+        (do
+          (crypto/copy! (cast (ptr u8) (field s theirs)) nonce 32)
+          (if (and (derive-keys! s nonce (cast (ptr u8) (field s keys)))
+                   (make-reply! s eapol PAIRWISE true (our-element)))
+              (do (set! (.has-keys s) true)
+                  (set! (.installed s) false)
+                  (Reply))
+              (Reject "Wi-Fi key derivation failed"))))))
+
+; Messages with a message code: 3 of the first handshake, and group key updates.
+(defn secured-message! [(s (ptr Supplicant)) (eapol (ptr u8)) (count i64) (info u16)] (-> Action)
+  (block :result
+    (let [data-bytes (cast i64 (be eapol DATA-LENGTH 2))
+          (mut storage) (zeroed (array u8 512))
+          data (cast (ptr u8) (mut storage))
+          pairwise (!= (& info PAIRWISE) 0)]
+      (when (or (not (.has-keys s)) (not (mic-right? s eapol count)))
+        (return-from :result (Nothing)))
+      (when (and (.replay-known s) (<= (be eapol REPLAY 8) (.replay s)))
+        (return-from :result (Nothing)))
+      (when (and pairwise
+                 (not (crypto/equal? (index eapol NONCE) (cast (ptr u8) (field s theirs)) 32)))
+        (return-from :result (Nothing)))
+      (when (or (= (& info ENCRYPTED) 0) (> data-bytes MAX-DATA))
+        (return-from :result (Reject "The access point sent its group key unprotected")))
+      (crypto/copy! data (index eapol KEY-FRAME) data-bytes)
+      (when (not (crypto/unwrap! (index (cast (ptr u8) (field s keys)) 16) data data-bytes))
+        (return-from :result (Reject "The access point's group key could not be decrypted")))
+      (let [content (index data 8)
+            found (read-key-data s content (- data-bytes 8))]
+        ; Accepting another element would let an attacker weaken the connection.
+        (when (and pairwise (not (.element-right found)))
+          (return-from :result (Reject "The access point's security settings changed while joining")))
+        (when (or (= (.group found) 0) (and (not pairwise) (not (.installed s))))
+          (return-from :result (Reject "The access point sent no usable group key")))
+        (when (not (make-reply! s eapol (| SECURE (if pairwise PAIRWISE 0)) false ""))
+          (return-from :result (Reject "Wi-Fi reply could not be signed")))
+        (set! (.replay s) (be eapol REPLAY 8))
+        (set! (.replay-known s) true)
+        (let [first (and pairwise (not (.installed s)))
+              new-group (take-group! s (index content (.group found)) (.number found)
+                                     (index eapol SEQUENCE))]
+          (when pairwise (set! (.installed s) true))
+          (cond first (InstallAll)
+                new-group (InstallGroup)
+                :else (Reply)))))))
+
+;;; Handle one Ethernet frame of type 0x888e. Its message code is restored
+;;; after checking, so the frame is unchanged.
+(defn receive! [(s (ptr Supplicant)) (frame (ptr u8)) (length i64)] (-> Action)
+  (block :result
+    (when (< length (+ HEADER KEY-FRAME)) (return-from :result (Nothing)))
+    (let [eapol (index frame HEADER)
+          count (+ (cast i64 (be eapol 2 2)) 4)
+          info (cast u16 (be eapol INFO 2))]
+      (when (or (> (+ HEADER count) length)
+                (< count (+ KEY-FRAME (cast i64 (be eapol DATA-LENGTH 2))))
+                (!= (byte eapol 1) 3)
+                (not (crypto/equal? (index frame 6) (cast (ptr u8) (field s peer)) 6))
+                (= (& info ACK) 0)
+                (!= (& info FAILURE) 0))
+        (return-from :result (Nothing)))
+      (when (or (!= (byte eapol 4) 2) (!= (& info 7) VERSION-AES))
+        (return-from :result (Reject "The access point uses an unsupported key handshake")))
+      (if (= (& info HAS-MIC) 0)
+          (if (= (& info PAIRWISE) 0) (Nothing) (first-message! s eapol))
+          (secured-message! s eapol count info)))))
+
+(defn replied? [(s (ptr Supplicant)) (expected (ptr u8)) (count i64)] (-> bool)
+  (and (= (reply-bytes s) count) (crypto/equal? (reply s) expected count)))
+
+; One changed bit must fail the message code.
+(defn damaged-ignored? [(s (ptr Supplicant)) (frame (ptr u8)) (count i64)] (-> bool)
+  (let [last (index frame (- count 1))]
+    (store! last (^ (load last) 1))
+    (let [ignored (match (receive! s frame count) (Nothing [] true) (_ false))]
+      (store! last (^ (load last) 1))
+      ignored)))
+
+;;; A whole handshake and a group key update against frames from a separate
+;;; implementation, with the IEEE example password "password" on network "IEEE".
+(defn verify! [] (-> bool)
+  (let [(mut key) (: [244 44 111 197 45 240 235 239 158 187 75 144 179 138 95 144 46 131 254 27 19 90 112 226
+          58 237 118 46 151 16 161 46] (array u8 32))
+        (mut peer) (: [2 1 2 3 4 5] (array u8 6))
+        (mut local) (: [2 161 162 163 164 165] (array u8 6))
+        (mut random) (: [200 201 202 203 204 205 206 207 208 209 210 211 212 213 214 215 216 217 218 219 220 221 222 223
+          224 225 226 227 228 229 230 231] (array u8 32))
+        (mut element) (: [48 20 1 0 0 15 172 4 1 0 0 15 172 4 1 0 0 15 172 2 12 0] (array u8 22))
+        (mut message1) (: [2 161 162 163 164 165 2 1 2 3 4 5 136 142 2 3 0 95 2 0 138 0 16 0
+          0 0 0 0 0 0 1 100 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116
+          117 118 119 120 121 122 123 124 125 126 127 128 129 130 131 0 0 0 0 0 0 0 0 0
+          0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+          0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0] (array u8 113))
+        (mut message2) (: [2 1 2 3 4 5 2 161 162 163 164 165 136 142 1 3 0 117 2 1 10 0 0 0
+          0 0 0 0 0 0 1 200 201 202 203 204 205 206 207 208 209 210 211 212 213 214 215 216
+          217 218 219 220 221 222 223 224 225 226 227 228 229 230 231 0 0 0 0 0 0 0 0 0
+          0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 232
+          66 78 50 244 240 228 144 104 104 243 203 235 25 11 40 0 22 48 20 1 0 0 15 172
+          4 1 0 0 15 172 4 1 0 0 15 172 2 0 0] (array u8 135))
+        (mut message3) (: [2 161 162 163 164 165 2 1 2 3 4 5 136 142 2 3 0 151 2 19 202 0 16 0
+          0 0 0 0 0 0 2 100 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116
+          117 118 119 120 121 122 123 124 125 126 127 128 129 130 131 0 0 0 0 0 0 0 0 0
+          0 0 0 0 0 0 0 9 8 7 6 5 4 0 0 0 0 0 0 0 0 0 0 160
+          50 245 102 9 88 250 19 42 13 83 153 238 195 151 85 0 56 83 193 100 103 62 158 46
+          95 119 77 43 131 183 181 139 243 12 254 101 152 28 139 202 64 76 37 158 178 190 127 38
+          249 60 242 3 141 163 209 130 239 95 21 54 125 12 123 255 250 206 226 224 234 125 156 162
+          99] (array u8 169))
+        (mut message4) (: [2 1 2 3 4 5 2 161 162 163 164 165 136 142 1 3 0 95 2 3 10 0 0 0
+          0 0 0 0 0 0 2 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+          0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+          0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 177
+          229 83 161 104 200 52 122 48 210 179 117 151 222 116 33 0 0] (array u8 113))
+        (mut weakened) (: [2 161 162 163 164 165 2 1 2 3 4 5 136 142 2 3 0 151 2 19 202 0 16 0
+          0 0 0 0 0 0 2 100 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116
+          117 118 119 120 121 122 123 124 125 126 127 128 129 130 131 0 0 0 0 0 0 0 0 0
+          0 0 0 0 0 0 0 9 8 7 6 5 4 0 0 0 0 0 0 0 0 0 0 250
+          239 119 118 77 195 177 120 197 110 12 115 222 130 155 137 0 56 99 1 235 24 124 18 231
+          174 230 20 191 55 173 233 90 90 171 51 153 41 112 169 233 165 42 55 198 29 191 28 117
+          113 167 31 215 51 114 248 51 220 105 110 135 16 118 216 16 144 171 165 125 57 198 77 169
+          175] (array u8 169))
+        (mut update) (: [2 161 162 163 164 165 2 1 2 3 4 5 136 142 2 3 0 127 2 19 130 0 16 0
+          0 0 0 0 0 0 3 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+          0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+          0 0 0 0 0 0 0 9 8 7 6 5 4 0 0 0 0 0 0 0 0 0 0 83
+          66 184 73 31 152 126 106 85 26 7 55 30 36 70 15 0 32 44 236 59 137 146 128 160
+          174 108 249 55 184 218 211 51 173 153 114 170 114 145 134 168 154 93 33 34 112 232 34 157
+          242] (array u8 145))
+        (mut updated) (: [2 1 2 3 4 5 2 161 162 163 164 165 136 142 1 3 0 95 2 3 2 0 0 0
+          0 0 0 0 0 0 3 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+          0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+          0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 147
+          144 53 109 186 113 85 138 137 37 155 113 110 17 16 31 0 0] (array u8 113))
+        s (primitive/alloc-static Supplicant)
+        bytes1 (cast (ptr u8) (mut message1))
+        bytes3 (cast (ptr u8) (mut message3))
+        begin (start! s (cast (ptr u8) (mut key)) (cast (ptr u8) (mut local))
+                      (cast (ptr u8) (mut peer)) (cast (ptr u8) (mut random))
+                      (slice::new (cast (ptr u8) (mut element)) 22))]
+    (and begin
+         ; Message 3 means nothing before message 1.
+         (match (receive! s bytes3 169) (Nothing [] true) (_ false))
+         (match (receive! s bytes1 113) (Reply [] true) (_ false))
+         (replied? s (cast (ptr u8) (mut message2)) 135)
+         (match (receive! s (cast (ptr u8) (mut weakened)) 169) (Reject [_] true) (_ false))
+         (damaged-ignored? s bytes3 169)
+         (match (receive! s bytes3 169) (InstallAll [] true) (_ false))
+         (replied? s (cast (ptr u8) (mut message4)) 113)
+         (= (group-index s) 1)
+         (= (byte (pairwise-key s) 0) 168) (= (byte (pairwise-key s) 15) 59)
+         (= (byte (group-key s) 0) 50) (= (byte (group-sequence s) 0) 9)
+         ; Repeats must not install the keys again.
+         (match (receive! s bytes3 169) (Nothing [] true) (_ false))
+         (match (receive! s bytes1 113) (Nothing [] true) (_ false))
+         (match (receive! s (cast (ptr u8) (mut update)) 145) (InstallGroup [] true) (_ false))
+         (replied? s (cast (ptr u8) (mut updated)) 113)
+         (= (group-index s) 2)
+         (= (byte (group-key s) 0) 70))))

@@ -25,6 +25,7 @@
         show-native-progress!
         show-radeon-diagnostics!
         show-collector-status!
+        show-network!
         take-native-rotation!
         show-native-paused!
         take-pairing-request!
@@ -68,6 +69,8 @@
    (radeon-resources (slice u8))
    (radeon-mapping (slice u8))
    (collector-status (slice u8))
+   (network-status (slice u8))
+   (network-address u32)
    (gpu-visible bool)
    (gpu-color u32)
    (gpu-image bool)
@@ -214,6 +217,18 @@
           (canvas/text! out 24 51 (slice::new text 6) ink)
           (canvas/text! out 24 81 "THEN PRESS ENTER" ink)))))
 
+; Write an IPv4 address and return its length.
+(defn write-address! [(out (ptr u8)) (address u32)] (-> i64)
+  (let [(mut at) 0]
+    (for [i (range 0 4)]
+      (let [part (cast u8 (>> address (cast u32 (* (- 3 i) 8))))]
+        (when (> i 0) (store! (index out at) (: #\. u8)) (set! at (+ at 1)))
+        (when (>= part 100) (store! (index out at) (+ 48 (/ part 100))) (set! at (+ at 1)))
+        (when (>= part 10) (store! (index out at) (+ 48 (% (/ part 10) 10))) (set! at (+ at 1)))
+        (store! (index out at) (+ 48 (% part 10)))
+        (set! at (+ at 1))))
+    at))
+
 (defn draw-background! [(desktop (ptr Desktop))] (-> void)
   (let [out (.background (layers))
         width (display/width)
@@ -222,6 +237,14 @@
     (canvas/fill! out 0 0 width height 0x001b2938)
     (canvas/fill! out 0 0 width 4 (accent desktop))
     (canvas/text! out 28 22 "COIL OS" 0x00e5eee9)
+    (when (> (len (.network-status desktop)) 0)
+      (canvas/text! out 168 22 (.network-status desktop) 0x00e5eee9)
+      (when (!= (.network-address desktop) 0)
+        (let [(mut text) (zeroed (array u8 15))
+              bytes (cast (ptr u8) (mut text))]
+          (canvas/text! out (+ 182 (* 14 (len (.network-status desktop)))) 22
+                        (slice::new bytes (write-address! bytes (.network-address desktop)))
+                        0x00e5eee9))))
     (when (> (len (.collector-status desktop)) 0)
       (let [status (.collector-status desktop)
             count (if (> (len status) 64) 64 (len status))]
@@ -589,6 +612,15 @@
           (set! (.background-stale (layers)) true)
           (set! changed true))
         (render-when-ready! desktop changed)))))
+
+;;; Show the network's state beside the title, with the IPv4 address or 0.
+(defn show-network! [(message (slice u8)) (address u32)] (-> void)
+  (let [desktop (state)]
+    (when (and (.active desktop)
+               (or (!= (.network-status desktop) message) (!= (.network-address desktop) address)))
+      (set! (.network-status desktop) message)
+      (set! (.network-address desktop) address)
+      (render! desktop))))
 
 (defn show-collector-status! [(message (slice u8))] (-> void)
   (let [desktop (state)]

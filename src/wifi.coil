@@ -1,0 +1,279 @@
+;;; Joining the Wi-Fi network: connect, do the WPA2 handshake, reconnect after
+;;; a loss, and present the connection as a packet link.
+(module wifi)
+(import "coil.primitive" :as primitive)
+(import "bluetooth-debug" :as debug)
+(import "clock" :as clock)
+(import "linux-wifi" :as driver)
+(import "packet-link" :as link)
+(import "serial" :as serial)
+(import "wpa" :as wpa)
+
+(export KEY-FILE-BYTES use-key! start! active? connected? connections status-text poll! rejoin!
+        bind-link! report!)
+
+; "COILWIFI", the name's length, 32 bytes of name, 32 bytes of key
+(const KEY-FILE-BYTES 76)
+(const TURN-US (: 1000 u64))
+(const RETRY-MS (: 10000 u64))
+(const EAPOL (: 0x888e u16))
+
+(defstruct Wifi
+  [(active bool)
+   (has-key bool)
+   (name (array u8 32))
+   (name-bytes i64)
+   (key (array u8 32))
+   (retry-at u64)
+   (association u32)          ; the one that supplicant belongs to
+   (replied bool)
+   (installed bool)
+   (explained bool)           ; the screen already says why this attempt ended
+   (supplicant wpa/Supplicant)
+   (connected bool)
+   (connections u32)
+   (turns u64)
+   (busy-us u64)
+   (longest-us u64)
+   (long-turns u64)           ; over 2 ms, which the mouse could show
+   (address (array u8 6))
+   (last driver/Status)
+   (text (slice u8))])
+
+(defn state [] (-> (ptr Wifi))
+  (primitive/alloc-static Wifi))
+
+(defn note! [(text (slice u8))] (-> void)
+  (when (!= (.text (state)) text)
+    (set! (.text (state)) text)
+    (serial/text! text)
+    (serial/text! "\n")
+    (debug/note! text)))
+
+(defn use-key! [(file (slice u8))] (-> void)
+  (let [wifi (state)
+        magic (cast (slice u8) "COILWIFI")]
+    (when (and (= (len file) KEY-FILE-BYTES) (= (slice::new (slice::data file) 8) magic))
+      (let [count (cast i64 (get file 8))]
+        (when (and (> count 0) (<= count 32)
+                   (= (get file 9) 0) (= (get file 10) 0) (= (get file 11) 0))
+          (for [i (range 0 32)]
+            (store! (index (cast (ptr u8) (field wifi name)) i) (get file (+ 12 i)))
+            (store! (index (cast (ptr u8) (field wifi key)) i) (get file (+ 44 i))))
+          (set! (.name-bytes wifi) count)
+          (set! (.has-key wifi) true))))))
+
+(defn start! [] (-> bool)
+  (let [wifi (state)]
+    (when (driver/present?)
+      (if (driver/start!)
+          (do
+            (set! (.active wifi) true)
+            (note! (if (.has-key wifi) "Wi-Fi starting" "Wi-Fi starting without a saved network")))
+          (note! (driver/failure))))
+    (.active wifi)))
+
+(defn active? [] (-> bool)
+  (.active (state)))
+
+(defn connected? [] (-> bool)
+  (.connected (state)))
+
+;;; Counts connections, so that a caller can see a new one.
+(defn connections [] (-> u32)
+  (.connections (state)))
+
+(defn status-text [] (-> (slice u8))
+  (.text (state)))
+
+(defn give-up! [(reason (slice u8))] (-> void)
+  (note! reason)
+  (set! (.explained (state)) true)
+  (driver/disconnect!)
+  (do))
+
+(defn begin-handshake! [(status (ptr driver/Status))] (-> void)
+  (let [wifi (state)
+        (mut random) (zeroed (array u8 32))
+        (mut element) (zeroed (array u8 64))
+        count (driver/element! (cast (ptr u8) (mut element)) 64)]
+    (set! (.association wifi) (.association status))
+    (set! (.replied wifi) false)
+    (set! (.installed wifi) false)
+    (driver/random! (cast (ptr u8) (mut random)) 32)
+    (when (not (wpa/start! (cast (ptr wpa/Supplicant) (field wifi supplicant))
+                           (cast (ptr u8) (field wifi key))
+                           (cast (ptr u8) (field status address))
+                           (cast (ptr u8) (field status access-point))
+                           (cast (ptr u8) (mut random))
+                           (slice::new (cast (ptr u8) (mut element)) count)))
+      (give-up! "The Wi-Fi network does not use WPA2"))))
+
+(defn handshake! [(frame (ptr u8)) (bytes i64)] (-> void)
+  (let [wifi (state)
+        supplicant (cast (ptr wpa/Supplicant) (field wifi supplicant))
+        action (wpa/receive! supplicant frame bytes)
+        (mut unused) (zeroed (array u8 8))]
+    (match action
+      (Nothing [] (do))
+      (Reject [reason] (give-up! reason))
+      (_ (do
+           (set! (.replied wifi) true)
+           (when (not (driver/send! (wpa/reply supplicant) (wpa/reply-bytes supplicant)))
+             (give-up! "A Wi-Fi handshake reply could not be sent")))))
+    (match action
+      (InstallAll []
+        (set! (.installed wifi) true)
+        (when (not (and (driver/key! true 0 (wpa/pairwise-key supplicant) (cast (ptr u8) (mut unused)))
+                        (driver/key! false (wpa/group-index supplicant) (wpa/group-key supplicant)
+                                     (wpa/group-sequence supplicant))))
+          (give-up! "The Wi-Fi keys could not be installed"))
+        (when (not (.connected wifi)) (do (driver/authorize!) (do))))
+      (InstallGroup []
+        (when (not (driver/key! false (wpa/group-index supplicant) (wpa/group-key supplicant)
+                                (wpa/group-sequence supplicant)))
+          (give-up! "The new Wi-Fi group key could not be installed")))
+      (_ (do)))))
+
+; The next frame that is not part of the handshake.
+(defn take-frame! [(bytes (ptr i64))] (-> (ptr u8))
+  (block :result
+    (while true
+      (let [frame (driver/receive! bytes)]
+        (when (or (= frame (cast (ptr u8) 0)) (< (load bytes) 14)
+                  (!= (| (<< (cast u16 (load (index frame 12))) 8) (cast u16 (load (index frame 13))))
+                      EAPOL))
+          (return-from :result frame))
+        (handshake! frame (load bytes))
+        (driver/release!)))
+    (cast (ptr u8) 0)))
+
+(defn follow! [] (-> void)
+  (let [wifi (state)
+        status (cast (ptr driver/Status) (field wifi last))
+        before (.state status)]
+    (driver/status! status)
+    (let [now (.state status)]
+      (when (!= now before)
+        (cond (= now driver/CONNECTING)
+                (do
+                  (set! (.explained wifi) false)
+                  (note! "Wi-Fi joining"))
+              (= now driver/CONNECTED)
+                (do
+                  (set! (.address wifi) (.address status))
+                  (set! (.connected wifi) true)
+                  (set! (.connections wifi) (+ (.connections wifi) 1))
+                  (note! "Wi-Fi connected"))
+              (or (= now driver/FAILED) (= now driver/STOPPED))
+                (do
+                  (set! (.active wifi) false)
+                  (note! "Wi-Fi driver stopped. See F1"))
+              (= now driver/READY)
+                (cond (.explained wifi) (do)
+                      (.connected wifi) (note! "Wi-Fi connection lost")
+                      (and (= before driver/ASSOCIATED) (.installed wifi))
+                        (note! "Wi-Fi driver did not open the connection")
+                      (= before driver/ASSOCIATED)
+                        (note! (if (.replied wifi)
+                                   "Wi-Fi refused the saved key"
+                                   "Wi-Fi handshake did not start"))
+                      (= before driver/CONNECTING) (note! "Wi-Fi network not found or refused")
+                      (not (.has-key wifi)) (note! "Wi-Fi ready, no saved network"))))
+      (when (!= now driver/CONNECTED) (set! (.connected wifi) false))
+      (when (and (>= now driver/ASSOCIATED) (<= now driver/CONNECTED)
+                 (!= (.association status) (.association wifi)))
+        (begin-handshake! status))
+      (when (and (= now driver/READY) (.has-key wifi) (clock/expired? (.retry-at wifi)))
+        ; Anything still queued is from an earlier connection.
+        (let [(mut bytes) 0]
+          (while (!= (driver/receive! (mut bytes)) (cast (ptr u8) 0)) (driver/release!)))
+        (set! (.retry-at wifi) (clock/deadline RETRY-MS))
+        (driver/connect! (slice::new (cast (ptr u8) (field wifi name)) (.name-bytes wifi)))
+        (do)))))
+
+; The limit applies between steps of the driver, so one step can exceed it.
+(defn run-driver! [] (-> void)
+  (let [wifi (state)
+        start (clock/microseconds)]
+    (driver/run! TURN-US)
+    (let [spent (- (clock/microseconds) start)]
+      (set! (.turns wifi) (+ (.turns wifi) 1))
+      (set! (.busy-us wifi) (+ (.busy-us wifi) spent))
+      (when (> spent 2000) (set! (.long-turns wifi) (+ (.long-turns wifi) 1)))
+      (when (> spent (.longest-us wifi)) (set! (.longest-us wifi) spent)))))
+
+;;; Call often. Packets wait for the link's receive once connected.
+(defn poll! [] (-> void)
+  (when (.active (state))
+    (run-driver!)
+    (follow!)
+    (when (= (.state (.last (state))) driver/ASSOCIATED)
+      (let [(mut bytes) 0]
+        (while (!= (take-frame! (mut bytes)) (cast (ptr u8) 0)) (driver/release!))))))
+
+;;; Leave the network and join it again.
+(defn rejoin! [] (-> bool)
+  (set! (.retry-at (state)) 0)
+  (set! (.explained (state)) false)
+  (driver/disconnect!))
+
+(defn link-send! [(context (ptr u8)) (frame (ptr u8)) (bytes i64)] (-> bool)
+  (and (connected?) (driver/send! frame bytes)))
+
+(defn link-receive! [(context (ptr u8)) (bytes (ptr i64))] (-> (ptr u8))
+  (poll!)
+  (if (connected?) (take-frame! bytes) (cast (ptr u8) 0)))
+
+(defn link-release! [(context (ptr u8))] (-> void)
+  (driver/release!))
+
+(defn link-address [(context (ptr u8)) (position i64)] (-> u8)
+  (load (index (cast (ptr u8) (field (state) address)) position)))
+
+(defn bind-link! [(out (ptr link/Link))] (-> void)
+  (store! out (link/Link :context (cast (ptr u8) 0)
+                         :tx (fnptr-of link-send!)
+                         :rx (fnptr-of link-receive!)
+                         :release (fnptr-of link-release!)
+                         :mac-byte (fnptr-of link-address))))
+
+(defn number! [(value i64)] (-> void)
+  (when (< value 0) (serial/text! "-"))
+  (let [positive (if (< value 0) (- 0 value) value)]
+    (when (>= positive 10) (number! (/ positive 10)))
+    (serial/write! (+ 48 (cast u8 (% positive 10))))))
+
+;;; Print the connection and the networks found, for the wifi command.
+(defn report! [] (-> void)
+  (let [status (.last (state))]
+    (serial/text! (if (= (.text (state)) "") "No Wi-Fi card" (.text (state))))
+    (when (.connected (state))
+      (serial/text! ", ")
+      (number! (cast i64 (.frequency status)))
+      (serial/text! " MHz, ")
+      (number! (cast i64 (.signal status)))
+      (serial/text! " dBm"))
+    (serial/text! "\n")
+    (when (> (.turns (state)) 0)
+      (serial/text! "Driver time per turn: ")
+      (number! (cast i64 (/ (.busy-us (state)) (.turns (state)))))
+      (serial/text! " us average, ")
+      (number! (cast i64 (.longest-us (state))))
+      (serial/text! " us longest, ")
+      (number! (cast i64 (.long-turns (state))))
+      (serial/text! " of ")
+      (number! (cast i64 (.turns (state))))
+      (serial/text! " over 2 ms\n"))
+    (for [i (range 0 (cast i64 (.networks status)))]
+      (let [(mut network) (zeroed driver/Network)]
+        (when (driver/network! (cast u32 i) (mut network))
+          (serial/text! "  ")
+          (number! (cast i64 (.frequency network)))
+          (serial/text! " MHz ")
+          (number! (cast i64 (.signal network)))
+          (serial/text! (if (= (& (.security network) 2) 0) " dBm other " " dBm WPA2 "))
+          (for [j (range 0 (cast i64 (.name-bytes network)))]
+            (let [byte (load (index (cast (ptr u8) (field (mut network) name)) j))]
+              (serial/write! (if (and (>= byte 32) (< byte 127)) byte 63))))
+          (serial/text! "\n"))))))

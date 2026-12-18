@@ -38,6 +38,9 @@
 (import "bluetooth-live" :as bluetooth-live)
 (import "serial" :as serial)
 (import "virtio-net" :as nic)
+(import "wifi" :as wifi)
+(import "wpa" :as wpa)
+(import "wpa-crypto" :as wpa-crypto)
 
 (export run!)
 
@@ -276,6 +279,75 @@
                           (| le/SETUP-FLAG le/MOUSE-FLAG)
                           le/SETUP-FLAG)))
 
+; Keep the screen and the input devices going.
+(defn run-desktop! :cc (cc/NativeCc::C) [] (-> void)
+  (desktop/poll!)
+  (when (desktop/take-native-rotation!)
+    (desktop/show-native-paused! (native-gfx/toggle-rotation!)))
+  (when (native-gfx/frame-due?)
+    (let [status (native-gfx/redraw!)]
+      (if (= status "")
+          (desktop/invalidate!)
+          (do
+            (debug/note! status)
+            (desktop/show-native-status! status))))))
+
+(const ADDRESS-RETRY-MS (: 2000 u64))
+
+(defstruct Connection
+  [(network net/Network)
+   (link link/Link)
+   (wireless bool)
+   (wifi-connection u32)     ; the Wi-Fi connection that was last set up
+   (failures u32)            ; attempts to get an address on it
+   (retry-at u64)
+   (ready bool)])
+
+(defn connection [] (-> (ptr Connection))
+  (primitive/alloc-static Connection))
+
+(defn network [] (-> (ptr net/Network))
+  (cast (ptr net/Network) (field (connection) network)))
+
+(defn packet-link [] (-> (ptr link/Link))
+  (cast (ptr link/Link) (field (connection) link)))
+
+(defn report-lease! [] (-> void)
+  (serial/text! "DHCP lease: ")
+  (net/print-ip! (net/local-ip (network)))
+  (serial/text! " via ")
+  (net/print-ip! (net/gateway-ip (network)))
+  (serial/text! "\n"))
+
+; Wi-Fi comes and goes. Ask for an address each time it connects.
+(defn service-network! [] (-> void)
+  (let [current (connection)]
+    (when (.wireless current)
+      (wifi/poll!)
+      (when (and (.ready current) (not (wifi/connected?)))
+        (set! (.ready current) false))
+      (when (!= (wifi/connections) (.wifi-connection current))
+        (set! (.wifi-connection current) (wifi/connections))
+        (set! (.failures current) 0)
+        (set! (.retry-at current) 0))
+      (when (and (wifi/connected?) (not (.ready current)) (clock/expired? (.retry-at current)))
+        (set! (.ready current) (net/initialize! (network) (packet-link)))
+        (if (.ready current)
+            (report-lease!)
+            (do
+              (debug/note! "Wi-Fi connected, but the network gave no address")
+              (serial/text! "Wi-Fi connected, but the network gave no address.\n")
+              (set! (.failures current) (+ (.failures current) 1))
+              (set! (.retry-at current) (clock/deadline ADDRESS-RETRY-MS))
+              ; The connection itself may be at fault.
+              (when (and (>= (.failures current) 2) (wifi/connected?))
+                (do (wifi/rejoin!) (do))))))
+      (desktop/show-network! (if (and (wifi/connected?) (not (.ready current)))
+                                 "Wi-Fi has no address"
+                                 (wifi/status-text))
+                             (if (.ready current) (net/local-ip (network)) 0)))
+    (when (.ready current) (net/service! (network)))))
+
 (defn read-line! [(buffer (ptr u8)) (dma u64)] (-> i64)
   (block :read
     (let [(mut length) 0]
@@ -283,16 +355,8 @@
         (while (not (serial/ready?))
           (when (xhci/service-ports!) (desktop/refresh!))
           (when (desktop/take-pairing-request!) (setup-bluetooth! dma))
-          (desktop/poll!)
-          (when (desktop/take-native-rotation!)
-            (desktop/show-native-paused! (native-gfx/toggle-rotation!)))
-          (when (native-gfx/frame-due?)
-            (let [status (native-gfx/redraw!)]
-              (if (= status "")
-                  (desktop/invalidate!)
-                  (do
-                    (debug/note! status)
-                    (desktop/show-native-status! status))))))
+          (service-network!)
+          (run-desktop!))
         (let [byte (serial/read-byte)]
           (cond (= byte 13) (do (serial/text! "\n") (return-from :read length))
                 (= byte 10) (do (serial/text! "\n") (return-from :read length))
@@ -316,8 +380,6 @@
   (when display-ready
     (do (serial/text! (display/description)) (serial/text! "\n")))
   (let [device (primitive/alloc-static nic/Device)
-        network (primitive/alloc-static net/Network)
-        packet-link (primitive/alloc-static link/Link)
         buffer (cast (ptr u8) (primitive/alloc-static (array u8 260)))
         timed (clock/initialize!)
         has-radeon (and timed display-ready (strix-halo-radeon?))
@@ -332,10 +394,10 @@
         backend
           (cond (not timed) ""
                 (nic/initialize! device dma)
-                  (do (nic/bind-link! device packet-link) "Coil VirtIO")
-                (linux-ne2k/bind! packet-link) "Linux ne2k-pci (v6.12)"
-                :else "")
-        ready (and (!= backend "") (net/initialize! network packet-link))]
+                  (do (nic/bind-link! device (packet-link)) "Coil VirtIO")
+                (linux-ne2k/bind! (packet-link)) "Linux ne2k-pci (v6.12)"
+                :else "")]
+    (set! (.ready (connection)) (and (!= backend "") (net/initialize! (network) (packet-link))))
     (when (and timed
                interactive
                (not (desktop/input-ready?))
@@ -378,15 +440,15 @@
       (serial/text! "Ethernet driver: ")
       (serial/text! backend)
       (serial/text! "\n"))
-    (if ready
-        (do
-          (serial/text! "DHCP lease: ")
-          (net/print-ip! (net/local-ip network))
-          (serial/text! " via ")
-          (net/print-ip! (net/gateway-ip network))
-          (serial/text! "\n"))
-        (serial/text! "Network initialization failed.\n"))
-    (serial/text! "Commands: help, gpu, gpu3d, triangle, cube, usb, frame, xhci, xhci-bt, xhci-bt-usb, xhci-key, bt-firmware, bt-crypto, bt-connect, bt-secure, bt-passkey, bt-classic, bt-setup, radeon, radeon-psp, radeon-firmware, radeon-ring, radeon-cube, radeon-shader, gfx11, gfx11-firmware, psp13, pci-bars, paging, pages, mappings, net, dns HOST, get HOST\n")
+    (when interactive (net/set-idle! (fnptr-of run-desktop!)))
+    (cond (.ready (connection)) (report-lease!)
+          (!= backend "") (serial/text! "Network initialization failed.\n")
+          (and timed (wifi/start!))
+            (do
+              (wifi/bind-link! (packet-link))
+              (set! (.wireless (connection)) true))
+          :else (serial/text! "No network.\n"))
+    (serial/text! "Commands: help, gpu, gpu3d, triangle, cube, usb, frame, xhci, xhci-bt, xhci-bt-usb, xhci-key, bt-firmware, bt-crypto, bt-connect, bt-secure, bt-passkey, bt-classic, bt-setup, radeon, radeon-psp, radeon-firmware, radeon-ring, radeon-cube, radeon-shader, gfx11, gfx11-firmware, psp13, pci-bars, paging, pages, mappings, wifi, wifi-rejoin, wifi-crypto, net, dns HOST, get HOST\n")
     (loop (serial/text! "coil> ")
       (let [length (read-line! buffer dma)
             command (slice::new buffer length)]
@@ -551,7 +613,7 @@
                   (serial/text! "\n"))
               (= command "") (do)
               (= command "help")
-                (serial/text! "gpu       Change the display palette\ngpu3d     Run a VirGL clear and verify GPU readback\ntriangle  Draw and verify a shaded 3D triangle\ncube      Start the rotating 3D cube\nusb       List the USB hubs and input devices in use\nframe     Time one redraw of the whole screen\nxhci      Test the first xHCI controller\nxhci-bt   Configure the Framework Bluetooth USB device\nxhci-key  Verify a USB keyboard A report\nbt-firmware  Validate the embedded MediaTek firmware image\nbt-secure TYPE ADDRESS  Connect an LE HID device with ephemeral pairing\nbt-passkey TYPE ADDRESS  Pair by typing a code on an LE keyboard\nbt-classic 0 ADDRESS  Pair a Classic HID keyboard\nbt-setup  Discover the Framework's Bluetooth keyboard and mouse\nradeon    Check the Strix Halo PCI function and VBIOS\nnet       Show network status\ndns HOST  Resolve an IPv4 address\nget HOST  Fetch / over HTTP\n")
+                (serial/text! "gpu       Change the display palette\ngpu3d     Run a VirGL clear and verify GPU readback\ntriangle  Draw and verify a shaded 3D triangle\ncube      Start the rotating 3D cube\nusb       List the USB hubs and input devices in use\nframe     Time one redraw of the whole screen\nxhci      Test the first xHCI controller\nxhci-bt   Configure the Framework Bluetooth USB device\nxhci-key  Verify a USB keyboard A report\nbt-firmware  Validate the embedded MediaTek firmware image\nbt-secure TYPE ADDRESS  Connect an LE HID device with ephemeral pairing\nbt-passkey TYPE ADDRESS  Pair by typing a code on an LE keyboard\nbt-classic 0 ADDRESS  Pair a Classic HID keyboard\nbt-setup  Discover the Framework's Bluetooth keyboard and mouse\nradeon    Check the Strix Halo PCI function and VBIOS\nwifi      Show the Wi-Fi connection and the networks found\nwifi-rejoin  Leave the Wi-Fi network and join it again\nnet       Show network status\ndns HOST  Resolve an IPv4 address\nget HOST  Fetch / over HTTP\n")
               (= command "gpu")
                 (if (and display-ready (desktop/toggle!))
                     (serial/text! "Display palette changed.\n")
@@ -573,23 +635,30 @@
                 (if (and (= gpu-status virgl/OK) (desktop/start-cube!))
                     (serial/text! "Rotating cube active in the graphics window.\n")
                     (serial/text! "VirGL desktop unavailable.\n"))
+              (= command "wifi") (wifi/report!)
+              (= command "wifi-rejoin")
+                (serial/text! (if (wifi/rejoin!) "Rejoining\n" "Wi-Fi is not connected\n"))
+              (= command "wifi-crypto")
+                (serial/text! (if (and (wpa-crypto/verify!) (wpa/verify!))
+                                  "WPA2 handshake verified\n"
+                                  "WPA2 handshake failed\n"))
               (= command "net")
-                (if ready
+                (if (.ready (connection))
                     (do
                       (serial/text! "IPv4 ")
-                      (net/print-ip! (net/local-ip network))
+                      (net/print-ip! (net/local-ip (network)))
                       (serial/text! ", gateway ")
-                      (net/print-ip! (net/gateway-ip network))
+                      (net/print-ip! (net/gateway-ip (network)))
                       (serial/text! ", MAC ")
                       (for [i (range 0 6)]
                         (when (> i 0) (serial/write! 58))
-                        (serial/hex! (link/mac packet-link i)))
+                        (serial/hex! (link/mac (packet-link) i)))
                       (serial/text! "\n"))
                     (serial/text! "Network unavailable.\n"))
               (and (> length 4) (= (slice::new buffer 4) "dns "))
-                (if ready
+                (if (.ready (connection))
                     (let [address
-                            (net/resolve! network
+                            (net/resolve! (network)
                                           (slice::new (index buffer 4)
                                                       (- length 4)))]
                       (if (= address 0)
@@ -597,9 +666,9 @@
                           (do (net/print-ip! address) (serial/text! "\n"))))
                     (serial/text! "Network unavailable.\n"))
               (and (> length 4) (= (slice::new buffer 4) "get "))
-                (if ready
+                (if (.ready (connection))
                     (do
-                      (when (not (net/fetch! network
+                      (when (not (net/fetch! (network)
                                              (slice::new (index buffer 4)
                                                          (- length 4))))
                         (serial/text! "\nFetch failed or timed out."))

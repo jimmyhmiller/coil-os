@@ -1,9 +1,11 @@
 (module network)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as primitive)
 (import "packet-link" :as link)
 (import "serial" :as serial)
 (import "clock" :as clock)
 
-(export Network resolve! fetch! initialize! print-ip! local-ip gateway-ip)
+(export Network resolve! fetch! initialize! service! set-idle! print-ip! local-ip gateway-ip)
 
 (const TIMEOUT-MS (: 2000 u64))
 
@@ -17,6 +19,22 @@
    (identifier u16)
    (port u16)
    (sequence u32)])
+
+(defn idle-callback [] (-> (ptr (Option (fnptr (cc/NativeCc::C) [] void))))
+  (primitive/alloc-static (Option (fnptr (cc/NativeCc::C) [] void))))
+
+;;; Call this between checks for a packet, so that waiting for the network
+;;; does not hold up the screen and the mouse.
+(defn set-idle! [(callback (fnptr (cc/NativeCc::C) [] void))] (-> void)
+  (store! (idle-callback) (Some callback)))
+
+(defn next-frame! [(network (ptr Network)) (length (ptr i64))] (-> (ptr u8))
+  (let [frame (link/receive! (.device network) length)]
+    (when (= frame (cast (ptr u8) 0))
+      (match (load (idle-callback))
+        (Some [idle] (call-ptr idle))
+        (None [] (do))))
+    frame))
 
 (defn byte [(bytes (ptr u8)) (offset i64)] (-> u8)
   (load (index bytes offset)))
@@ -121,9 +139,48 @@
              (= (be32 packet 38) (.local network)))
     (arp! network 2 (index packet 22) (be32 packet 28))))
 
+;;; Answer a ping: the same packet back, with the addresses exchanged.
+(defn answer-ping! [(network (ptr Network)) (packet (ptr u8)) (length i64)] (-> void)
+  (when (and (>= length 42)
+             (<= length 1514)
+             (= (be16 packet 12) 0x0800)
+             (= (byte packet 14) 0x45)
+             (= (byte packet 23) 1)
+             (= (be32 packet 30) (.local network))
+             (= (& (be16 packet 20) 0x3fff) 0)
+             (= (byte packet 34) 8))
+    (let [total (cast i64 (be16 packet 16))
+          out (frame network)]
+      (when (and (>= total 28) (<= (+ total 14) length)
+                 (= (checksum (sum-words (index packet 34) (- total 20))) 0))
+        (for [i (range 0 (+ total 14))] (put! out i (byte packet i)))
+        (ethernet! network (index packet 6) 0x0800)
+        (put32! out 26 (be32 packet 30))
+        (put32! out 30 (be32 packet 26))
+        (put16! out 34 0)
+        (put16! out 36 0)
+        (put16! out 36 (checksum (sum-words (index out 34) (- total 20))))
+        (link/transmit! (.device network) out (+ total 14))
+        (do)))))
+
+;;; Answer what other machines ask while nothing here is waiting for a reply.
+(defn service! [(network (ptr Network))] (-> void)
+  (let [(mut length) 0
+        (mut packet) (link/receive! (.device network) (mut length))
+        (mut handled) 0]
+    (while (and (!= packet (cast (ptr u8) 0)) (< handled 32))
+      (answer-arp! network packet length)
+      (answer-ping! network packet length)
+      (link/release! (.device network))
+      (set! handled (+ handled 1))
+      (set! packet (if (< handled 32)
+                       (link/receive! (.device network) (mut length))
+                       (cast (ptr u8) 0))))))
+
 (defn initialize! [(network (ptr Network)) (device (ptr link/Link))] (-> bool)
   (block :ready
     (set! (.device network) device)
+    (set! (.local network) 0)
     (set! (.port network) 49151)
     (set! (.sequence network) (clock/nonce))
     (when (not (configure! network)) (return-from :ready false))
@@ -133,7 +190,7 @@
         (let [until (clock/deadline TIMEOUT-MS)]
           (while (not (clock/expired? until))
             (let [(mut length) 0
-                  packet (link/receive! device (mut length))]
+                  packet (next-frame! network (mut length))]
               (when (!= packet (cast (ptr u8) 0))
                 (if (and (>= length 42)
                          (= (be16 packet 12) 0x0806)
@@ -160,7 +217,7 @@
       (let [until (clock/deadline TIMEOUT-MS)]
         (while (not (clock/expired? until))
           (let [(mut size) 0
-                packet (link/receive! device (mut size))]
+                packet (next-frame! network (mut size))]
             (when (!= packet (cast (ptr u8) 0))
               (when (and (>= size 34)
                          (= (be16 packet 12) 0x0800)
@@ -524,60 +581,64 @@
                    (kind u8)
                    (lease (ptr Lease))] (-> bool)
   (block :result
-    (for [candidate (range 0 8)]
-      (let [(mut length) 0
-            udp (wait-ip! network 0 17 (mut length))]
-        (when (= udp (cast (ptr u8) 0)) (return-from :result false))
-        (let [message (index udp 8)
-              valid
-                (and (>= length 248)
-                     (= (be16 udp 0) 67)
-                     (= (be16 udp 2) 68)
-                     (>= (be16 udp 4) 248)
-                     (<= (cast i64 (be16 udp 4)) length)
-                     (= (byte message 0) 2)
-                     (= (byte message 1) 1)
-                     (= (byte message 2) 6)
-                     (= (be32 message 4) transaction)
-                     (= (be32 message 236) 0x63825363))
-              (mut ours) valid]
-          (when valid
-            (for [i (range 0 6)]
-              (when (!= (byte message (+ i 28)) (link/mac (.device network) i))
-                (set! ours false))))
-          (when ours
-            (store! lease (zeroed Lease))
-            (set! (.address lease) (be32 message 16))
-            (set! ours
-                  (dhcp-options! message (- (cast i64 (be16 udp 4)) 8) lease)))
-          (link/release! (.device network))
-          (when (and ours
-                     (= (.kind lease) kind)
-                     (!= (.address lease) 0)
-                     (!= (.server lease) 0))
-            (return-from :result true)))))
+    ; Other machines' broadcasts arrive here too, so only time ends the wait.
+    (let [until (clock/deadline TIMEOUT-MS)]
+      (while (not (clock/expired? until))
+        (let [(mut length) 0
+              udp (wait-ip! network 0 17 (mut length))]
+          (when (= udp (cast (ptr u8) 0)) (return-from :result false))
+          (let [message (index udp 8)
+                valid
+                  (and (>= length 248)
+                       (= (be16 udp 0) 67)
+                       (= (be16 udp 2) 68)
+                       (>= (be16 udp 4) 248)
+                       (<= (cast i64 (be16 udp 4)) length)
+                       (= (byte message 0) 2)
+                       (= (byte message 1) 1)
+                       (= (byte message 2) 6)
+                       (= (be32 message 4) transaction)
+                       (= (be32 message 236) 0x63825363))
+                (mut ours) valid]
+            (when valid
+              (for [i (range 0 6)]
+                (when (!= (byte message (+ i 28)) (link/mac (.device network) i))
+                  (set! ours false))))
+            (when ours
+              (store! lease (zeroed Lease))
+              (set! (.address lease) (be32 message 16))
+              (set! ours
+                    (dhcp-options! message (- (cast i64 (be16 udp 4)) 8) lease)))
+            (link/release! (.device network))
+            (when (and ours
+                       (= (.kind lease) kind)
+                       (!= (.address lease) 0)
+                       (!= (.server lease) 0))
+              (return-from :result true))))))
     false))
 
 (defn configure! [(network (ptr Network))] (-> bool)
   (block :result
-    (for [attempt (range 0 3)]
-      (let [transaction (clock/nonce)
-            (mut offer) (zeroed Lease)
-            (mut ack) (zeroed Lease)]
-        (when (and (dhcp-request! network transaction 1 0 0)
-                   (dhcp-reply! network transaction 2 (mut offer))
-                   (dhcp-request! network
-                                  transaction
-                                  3
-                                  (.address offer)
-                                  (.server offer))
-                   (dhcp-reply! network transaction 5 (mut ack))
-                   (= (.server ack) (.server offer))
-                   (= (.address ack) (.address offer))
-                   (!= (.gateway ack) 0)
-                   (!= (.dns ack) 0))
-          (set! (.local network) (.address ack))
-          (set! (.gateway network) (.gateway ack))
-          (set! (.dns network) (.dns ack))
-          (return-from :result true))))
+    ; One transaction for all attempts: a server may check that an address is free
+    ; for longer than one attempt before it offers it.
+    (let [transaction (clock/nonce)]
+      (for [attempt (range 0 3)]
+        (let [(mut offer) (zeroed Lease)
+              (mut ack) (zeroed Lease)]
+          (when (and (dhcp-request! network transaction 1 0 0)
+                     (dhcp-reply! network transaction 2 (mut offer))
+                     (dhcp-request! network
+                                    transaction
+                                    3
+                                    (.address offer)
+                                    (.server offer))
+                     (dhcp-reply! network transaction 5 (mut ack))
+                     (= (.server ack) (.server offer))
+                     (= (.address ack) (.address offer))
+                     (!= (.gateway ack) 0)
+                     (!= (.dns ack) 0))
+            (set! (.local network) (.address ack))
+            (set! (.gateway network) (.gateway ack))
+            (set! (.dns network) (.dns ack))
+            (return-from :result true)))))
     false))

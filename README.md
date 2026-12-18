@@ -66,6 +66,17 @@ The graphics window shows a rotating cube on startup. The serial command
 diagnostic, and `gpu3d` verifies a solid-color clear. See the
 [VirtIO GPU adapter notes](drivers/linux/virtgpu/README.md) for host requirements.
 
+## Wi-Fi on the Framework
+
+Coil OS runs Linux's MT7925 driver, mac80211 and cfg80211 on the Framework's
+Wi-Fi card, and does the WPA2 handshake itself. See the
+[driver notes](drivers/linux/mt7925/README.md). It joins the network in `WIFI.KEY`
+on the boot volume, rejoins after a loss, and shows the state and address beside
+the title. In the terminal, `wifi` shows the connection and the networks found,
+`wifi-rejoin` leaves and joins again, and `net`, `dns` and `get` work as above.
+
+`WIFI.KEY` is enough to join the network. Keep it, and the stick it is on, private.
+
 ## EFI image and custom QEMU runs
 
 `coil run -- boot` builds `build/esp/EFI/BOOT/BOOTX64.EFI` without launching
@@ -78,7 +89,8 @@ the Framework into `firmware/`, which git ignores and which survives deleting
 `build/`. Then `coil run -- usb firmware/mt7925.bin firmware/radeon` builds the
 image. `tools/boot_framework.sh HOST` writes the image to the SanDisk stick,
 verifies it, and reboots the Framework into it once. It needs the KVM switched
-to the Framework. `tools/return_to_linux.sh HOST` resets it from this Mac over
+to the Framework. With `--wifi`, it also copies the key of the Framework's own
+Wi-Fi network from Linux onto the stick. `tools/return_to_linux.sh HOST` resets it from this Mac over
 Bluetooth, and the normal boot order starts Linux.
 
 Use `coil run -- usb MT7925_IMAGE GFX11_DIRECTORY` to build

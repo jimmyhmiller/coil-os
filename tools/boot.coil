@@ -330,6 +330,34 @@
             "-o"
             "build/micro-ecc.obj"]))
 
+; Link a file into the program as coil_NAME_data and coil_NAME_size. An empty
+; path gives an empty file.
+(defn embed! [(name String) (path (slice u8))] (-> void)
+  (let [base (join "build/embedded-" name "")
+        symbol (join "coil_" name "")
+        (mut contents) (zeroed (slice u8))]
+    (when (!= path "")
+      (match (fs/read-file (alloc/malloc-allocator) path)
+        (Err [error] (fail-with path error))
+        (Ok [bytes] (set! contents bytes))))
+    (write-build-input! (join base ".bin" "") contents)
+    (write-build-input! (join base ".s" "")
+      (join (join "    .text\n"
+                  (getter symbol "_data" "    leaq payload(%rip), %rax\n")
+                  (getter symbol "_size" "    movl $(payload_end-payload), %eax\n"))
+            "    .section .rdata,\"dr\"\n    .p2align 4\npayload:\n"
+            (join "    .incbin \"" base ".bin\"\npayload_end:\n")))
+    (execute "/opt/homebrew/opt/llvm/bin/clang"
+             ["-target" "x86_64-unknown-uefi" "-c" (join base ".s" "") "-o" (join base ".obj" "")])))
+
+; The Wi-Fi driver is a separate image: see drivers/linux/mt7925. Its firmware
+; is fetched with the Bluetooth firmware, so a build has both or neither.
+(defn build-wifi! [(with-firmware bool)] (-> void)
+  (execute "make" ["-s" "-j8" "-f" "drivers/linux/mt7925/Makefile"])
+  (embed! "wifi_image" "build/wifi/wifi.bin")
+  (embed! "wifi_patch" (if with-firmware "firmware/mt7925-wifi-patch.bin" ""))
+  (embed! "wifi_program" (if with-firmware "firmware/mt7925-wifi-program.bin" "")))
+
 (defn build-image [(firmware-path (slice u8)) (gfx11-directory (slice u8))]
   (-> void)
   (execute "mkdir" ["-p" EFI-DIR])
@@ -339,6 +367,7 @@
   (compile-radeon-shader "cube")
   (compile-radeon-shader "paint")
   (compile-p256)
+  (build-wifi! (!= firmware-path ""))
   (compile-driver "drivers/linux/amdgpu/driver.c" "build/linux-gfx11.obj")
   (compile-driver "drivers/linux/ne2k/driver.c" "build/linux-ne2k.obj")
   (compile-driver "drivers/linux/ne2k/upstream/8390.c" "build/linux-8390.obj")
@@ -374,6 +403,9 @@
             "build/gfx-cube-coff.obj"
             "build/gfx-paint-coff.obj"
             "build/micro-ecc.obj"
+            "build/embedded-wifi_image.obj"
+            "build/embedded-wifi_patch.obj"
+            "build/embedded-wifi_program.obj"
             "build/linux-gfx11.obj"
             "build/linux-ne2k.obj"
             "build/linux-8390.obj"
@@ -406,6 +438,10 @@
   (execute "mkdir" ["-p" "firmware/radeon"])
   (fetch-firmware-file! host "mediatek/mt7925/BT_RAM_CODE_MT7925_1_1_hdr.bin"
                         "firmware/mt7925.bin")
+  (fetch-firmware-file! host "mediatek/mt7925/WIFI_MT7925_PATCH_MCU_1_1_hdr.bin"
+                        "firmware/mt7925-wifi-patch.bin")
+  (fetch-firmware-file! host "mediatek/mt7925/WIFI_RAM_CODE_MT7925_1_1.bin"
+                        "firmware/mt7925-wifi-program.bin")
   (for [name (: ["gc_11_5_1_pfp.bin" "gc_11_5_1_me.bin" "gc_11_5_1_mec.bin"
                  "gc_11_5_1_rlc.bin" "gc_11_5_1_imu.bin" "gc_11_5_1_mes_2.bin"
                  "gc_11_5_1_mes1.bin" "sdma_6_1_1.bin" "psp_14_0_0_toc.bin"
