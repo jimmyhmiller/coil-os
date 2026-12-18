@@ -366,6 +366,30 @@
           (Ok [present]
             (when (not present) (fail-with "Missing Framework PSP firmware" filename))))))))
 
+; Copy the firmware Linux installed on the Framework. The files live outside
+; build/ so that clearing it does not lose them.
+(defn fetch-firmware-file! [(host String) (source String) (output String)] (-> void)
+  (let [allocator (alloc/malloc-allocator)
+        (mut contents) (zeroed child/RunResult)]
+    (capture! "ssh"
+              ["-o" "BatchMode=yes" host (join "zstd -dc /lib/firmware/" source ".zst")]
+              (mut contents)
+              (* 16 1024 1024))
+    (defer (child/RunResult::free allocator (mut contents)))
+    (write-build-input! output (.stdout contents))))
+
+(defn fetch-firmware! [(host String)] (-> void)
+  (execute "mkdir" ["-p" "firmware/radeon"])
+  (fetch-firmware-file! host "mediatek/mt7925/BT_RAM_CODE_MT7925_1_1_hdr.bin"
+                        "firmware/mt7925.bin")
+  (for [name (: ["gc_11_5_1_pfp.bin" "gc_11_5_1_me.bin" "gc_11_5_1_mec.bin"
+                 "gc_11_5_1_rlc.bin" "gc_11_5_1_imu.bin" "gc_11_5_1_mes_2.bin"
+                 "gc_11_5_1_mes1.bin" "sdma_6_1_1.bin" "psp_14_0_0_toc.bin"
+                 "psp_14_0_1_toc.bin" "psp_14_0_4_toc.bin"]
+                (slice String))]
+    (fetch-firmware-file! host (join "amdgpu/" name "") (join "firmware/radeon/" name "")))
+  (do (println "Firmware saved in firmware/")))
+
 (defn build-usb! [] (-> void)
   (let [allocator (alloc/malloc-allocator)
         disk (cast (ptr u8) (primitive/alloc-static (array u8 100663296)))
@@ -616,6 +640,11 @@ GALLIUM_DRIVER=radeonsi qemu-system-x86_64 -machine q35 -accel kvm -cpu host -m 
               (check-framework-tocs! (args/nth 3))
               (build-image (args/nth 2) (args/nth 3))
               (build-usb!))
+          (= command "firmware")
+            (let [host (args/nth 2)]
+              (when (or (!= (args/count) 3) (not (valid-host? host)))
+                (fail "Usage: coil run -- firmware HOST"))
+              (fetch-firmware! host))
           (= command "live-probe")
             (do
               (when (!= (args/count) 4)
@@ -643,5 +672,5 @@ GALLIUM_DRIVER=radeonsi qemu-system-x86_64 -machine q35 -accel kvm -cpu host -m 
                       (or (= command "gpu") (= command "blit"))
                       (= command "blit")))
           :else
-            (fail "Usage: coil run -- virgl HOST or coil run -- live-probe SOURCE OUTPUT or coil run -- {boot|usb|run|linux|gpu|blit} [QEMU arguments]")))
+            (fail "Usage: coil run -- {virgl|firmware} HOST or coil run -- live-probe SOURCE OUTPUT or coil run -- {boot|usb|run|linux|gpu|blit} [QEMU arguments]")))
   0)

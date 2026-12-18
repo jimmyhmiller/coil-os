@@ -2,9 +2,13 @@
 (import "coil.primitive" :as primitive)
 (import "linux-bochs" :as bochs)
 (import "linux-cirrus" :as cirrus)
+(import "physical-memory" :as memory)
+(import "paging" :as paging)
 
-(export WIDTH
-        HEIGHT
+(export MINIMUM-WIDTH
+        MINIMUM-HEIGHT
+        width
+        height
         initialize!
         install-gop!
         PixelLayout
@@ -20,11 +24,11 @@
         flip!
         fill!)
 
-(const WIDTH 960)
+; The desktop layout needs at least this much room. The QEMU Bochs and Cirrus
+; drivers run at exactly this size. A firmware framebuffer uses its full mode.
+(const MINIMUM-WIDTH 960)
 
-(const HEIGHT 540)
-
-(const PIXELS (* WIDTH HEIGHT))
+(const MINIMUM-HEIGHT 540)
 
 (defstruct Channel [(shift u32) (maximum u32)])
 (defstruct PixelLayout [(format u32) (red Channel) (green Channel) (blue Channel)])
@@ -93,75 +97,133 @@
   (Unavailable)
   (Bochs)
   (Cirrus)
-  (Gop [(pixels (ptr u32)) (stride i64) (layout PixelLayout) (scanout Scanout)]))
+  (Gop [(surface GopSurface)]))
+
+; Frames are composed in RAM, then changed pixels are copied to the scanout.
+(defstruct GopSurface
+  [(pixels (ptr u32))
+   (stride i64)
+   (layout PixelLayout)
+   (scanout Scanout)
+   (composed (ptr u32))
+   (presented (ptr u32))])
+
+(defstruct Size [(width i64) (height i64)])
+
+(defn size [] (-> (ptr Size))
+  (primitive/alloc-static Size))
+
+(defn width [] (-> i64)
+  (.width (size)))
+
+(defn height [] (-> i64)
+  (.height (size)))
+
+(defn set-size! [(columns i64) (rows i64)] (-> void)
+  (store! (size) (Size :width columns :height rows)))
 
 (defn backend [] (-> (ptr Backend))
   (primitive/alloc-static Backend))
 
 (defn initialize! [] (-> bool)
-  (cond (cirrus/initialize!) (do (store! (backend) (Cirrus)) true)
-        (bochs/initialize!) (do (store! (backend) (Bochs)) true)
+  (set-size! MINIMUM-WIDTH MINIMUM-HEIGHT)
+  (cond (cirrus/initialize!) (do (store! (backend) (Backend::Cirrus)) true)
+        (bochs/initialize!) (do (store! (backend) (Backend::Bochs)) true)
         :else false))
-
-(defn gop-composed [] (-> (ptr u32))
-  (cast (ptr u32) (primitive/alloc-static (array u32 PIXELS))))
-
-(defn gop-presented [] (-> (ptr u32))
-  (cast (ptr u32) (primitive/alloc-static (array u32 PIXELS))))
 
 (defn gop-presented? [] (-> (ptr bool))
   (primitive/alloc-static bool))
 
-(defn present-gop! [(scanout (ptr u32)) (stride i64)] (-> void)
-  (let [composed (gop-composed)
-        presented (gop-presented)
+(defn present-gop! [(surface GopSurface)] (-> void)
+  (let [columns (width)
         initialized (load (gop-presented?))]
-    (for [y (range 0 HEIGHT)]
-      (let [source (index composed (* y WIDTH))
-            previous (index presented (* y WIDTH))
-            destination (index scanout (* y stride))]
-        (for [x (range 0 WIDTH)]
+    (for [y (range 0 (height))]
+      (let [source (index (.composed surface) (* y columns))
+            previous (index (.presented surface) (* y columns))
+            destination (index (.pixels surface) (* y (.stride surface)))]
+        (for [x (range 0 columns)]
           (let [color (load (index source x))]
             (when (or (not initialized) (!= color (load (index previous x))))
               (primitive/volatile-store! (index destination x) color)
               (store! (index previous x) color))))))
     (store! (gop-presented?) true)))
 
+; Returns 0 unless every page is writable through the firmware's identity map.
+(defn allocate-frame! [(pages u64)] (-> u64)
+  (block :result
+    (let [base (memory/allocate! pages 4096 0x0000800000000000)]
+      (when (= base 0) (return-from :result 0))
+      (for [i (range 0 (cast i64 pages))]
+        (when (not (paging/writable-identity? (+ base (* (cast u64 i) 4096))))
+          (memory/release! base)
+          (return-from :result 0)))
+      base)))
+
 (defn install-gop! [(pixels (ptr u32))
                     (physical u64)
-                    (width u64)
-                    (height u64)
+                    (columns u64)
+                    (rows u64)
                     (stride u64)
                     (layout PixelLayout)
                     (capacity u64)] (-> bool)
-  (if (and (>= width WIDTH) (>= height HEIGHT))
-      (let [offset (+ (* (/ (- height HEIGHT) 2) stride) (/ (- width WIDTH) 2))]
+  (block :result
+    (when (or (< columns (cast u64 MINIMUM-WIDTH)) (< rows (cast u64 MINIMUM-HEIGHT)))
+      (return-from :result false))
+    (let [pages (/ (+ (* columns rows 4) 4095) 4096)
+          composed (allocate-frame! pages)]
+      (when (= composed 0) (return-from :result false))
+      (let [presented (allocate-frame! pages)]
+        (when (= presented 0)
+          (memory/release! composed)
+          (return-from :result false))
         (store! (gop-presented?) false)
+        (set-size! (cast i64 columns) (cast i64 rows))
         (store! (backend)
-                (Gop (index pixels (cast i64 offset))
-                     (cast i64 stride)
-                     layout
-                     (Scanout :address physical :bytes capacity)))
-        true)
-      false))
+                (Backend::Gop (GopSurface :pixels pixels
+                                          :stride (cast i64 stride)
+                                          :layout layout
+                                          :scanout (Scanout :address physical :bytes capacity)
+                                          :composed (cast (ptr u32) composed)
+                                          :presented (cast (ptr u32) presented))))
+        true))))
 
 (defn gop-scanout [] (-> (Option Scanout))
   (match (load (backend))
-    (Gop [_ _ _ scanout] (Some scanout))
+    (Gop [surface] (Some (.scanout surface)))
     (_ (None))))
 
 (defn pitch [] (-> i64)
-  WIDTH)
+  (width))
 
 (defn pixel-color [(color u32)] (-> u32)
   (match (load (backend))
-    (Gop [_ _ layout _] (native-color layout color))
+    (Gop [surface] (native-color (.layout surface) color))
     (_ color)))
+
+(defn append-text! [(out (ptr u8)) (at i64) (text (slice u8))] (-> i64)
+  (for [i (range 0 (len text))]
+    (store! (index out (+ at i)) (get text i)))
+  (+ at (len text)))
+
+(defn append-number! [(out (ptr u8)) (at i64) (value i64)] (-> i64)
+  (let [(mut divisor) 1
+        (mut end) at]
+    (while (>= (/ value divisor) 10) (set! divisor (* divisor 10)))
+    (while (> divisor 0)
+      (store! (index out end) (cast u8 (+ 48 (% (/ value divisor) 10))))
+      (set! end (+ end 1))
+      (set! divisor (/ divisor 10)))
+    end))
 
 (defn description [] (-> (slice u8))
   (match (load (backend))
     (Unavailable [] "")
-    (Gop [_ _ _ _] "Display: UEFI GOP framebuffer, 960x540")
+    (Gop [_]
+      (let [out (cast (ptr u8) (primitive/alloc-static (array u8 80)))
+            named (append-text! out 0 "Display: UEFI GOP framebuffer, ")
+            wide (append-number! out named (width))
+            by (append-text! out wide "x")]
+        (slice::new out (append-number! out by (height)))))
     (Bochs [] "Display driver: Linux bochs DRM (v6.12), 960x540")
     (Cirrus []
             "Display driver: Linux Cirrus (v6.12), 960x540, 2D blitter verified")))
@@ -169,14 +231,14 @@
 (defn back-buffer [] (-> (ptr u32))
   (match (load (backend))
     (Unavailable [] (cast (ptr u32) 0))
-    (Gop [_ _ _ _] (gop-composed))
+    (Gop [surface] (.composed surface))
     (Bochs [] (bochs/back-buffer))
     (Cirrus [] (cirrus/back-buffer))))
 
 (defn flip! [] (-> bool)
   (match (load (backend))
     (Unavailable [] false)
-    (Gop [pixels stride _ _] (do (present-gop! pixels stride) true))
+    (Gop [surface] (do (present-gop! surface) true))
     (Bochs [] (bochs/flip!))
     (Cirrus [] (cirrus/flip!))))
 

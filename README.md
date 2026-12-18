@@ -47,7 +47,9 @@ palette. The note currently lives in memory for the session.
 
 The desktop uses PS/2 input when available. With PS/2 disabled, it can
 use a USB boot keyboard and mouse connected directly to the first xHCI
-controller's root ports. The same desktop runs at 960×540. Cirrus exercises
+controller's root ports. The QEMU Bochs and Cirrus drivers run the desktop at
+960×540. On a UEFI framebuffer it fills the mode the firmware chose. Press F1
+to switch between the desktop and the diagnostics log. Cirrus exercises
 device-side 2D commands in QEMU, without using the Mac's physical GPU. See
 the [Bochs](drivers/linux/bochs/README.md) and
 [Cirrus](drivers/linux/cirrus/README.md) adapter notes.
@@ -70,17 +72,20 @@ QEMU. The EFI image is a development build. The current Framework acceptance
 test still requires standalone boot, working Bluetooth keyboard and mouse,
 and accelerated output from the native Radeon driver.
 
+Run `coil run -- firmware HOST` to copy the firmware that Linux installed on
+the Framework into `firmware/`, which git ignores and which survives deleting
+`build/`. Then `coil run -- usb firmware/mt7925.bin firmware/radeon` builds the
+image. `tools/boot_framework.sh HOST` writes the image to the SanDisk stick,
+verifies it, and reboots the Framework into it once. It needs the KVM switched
+to the Framework. `tools/return_to_linux.sh HOST` resets it from this Mac over
+Bluetooth, and the normal boot order starts Linux.
+
 Use `coil run -- usb MT7925_IMAGE GFX11_DIRECTORY` to build
 `build/coil-framework-usb.img`. The command needs `mkfs.fat` and mtools.
 The GFX11 directory must contain the seven GFX1151 firmware blobs, the SDMA 6.1.1 file, and the
 PSP 14.0.0, 14.0.1, and 14.0.4 firmware tables. Coil chooses the matching
 table at boot. The general `boot` command still supports firmware-free
 QEMU builds.
-
-To rebuild with the firmware set checked against this Framework Desktop, use
-`coil run -- usb build/framework-mt7925.bin build/framework-linux-firmware`.
-The MT7925 image, seven GFX1151 files, and PSP 14.0.1 TOC in this set match
-the files installed on the Framework when they were checked.
 
 The USB command creates a 96 MiB GPT disk image with one FAT32 EFI System Partition and
 verifies the removable-media executable by reading it back. The result is
@@ -90,8 +95,9 @@ The EFI application is unsigned. Firmware enforcing Secure Boot needs to
 explicitly trust the application before booting it.
 
 Coil discovers the ACPI timer and PCI configuration through firmware tables.
-On a supported 32-bit UEFI framebuffer of at least 960×540, it draws
-Notes after exiting firmware. The local QEMU tests exercise wired USB input
+On a supported 32-bit UEFI framebuffer of at least 960×540, it fills the
+screen after exiting firmware. The Framework shows the diagnostics log until
+the Radeon cube verifies, then the desktop. The local QEMU tests exercise wired USB input
 and the wrapped Linux Ethernet driver. Framework Ethernet and native Radeon
 rendering are still in development.
 

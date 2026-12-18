@@ -348,7 +348,7 @@
                                      :layout layout :capacity (.framebuffer-size mode)))))))))))
 
 (defn fits-desktop? [(screen Framebuffer)] (-> bool)
-  (and (>= (.width screen) graphics/WIDTH) (>= (.height screen) graphics/HEIGHT)))
+  (and (>= (.width screen) graphics/MINIMUM-WIDTH) (>= (.height screen) graphics/MINIMUM-HEIGHT)))
 
 (defn select-framebuffer! [(services (ptr BootServices)) (graphics (ptr GraphicsOutput))]
   (-> (Option Framebuffer))
@@ -367,8 +367,8 @@
               (when (= (call-ptr (.query-mode graphics) graphics id (mut size) (mut info)) 0)
                 (let [usable (match (mode-layout info size)
                                (None [] false)
-                               (Some [_] (and (>= (.width info) graphics/WIDTH)
-                                              (>= (.height info) graphics/HEIGHT))))]
+                               (Some [_] (and (>= (.width info) graphics/MINIMUM-WIDTH)
+                                              (>= (.height info) graphics/MINIMUM-HEIGHT))))]
                   (when (!= (cast u64 info) 0)
                     (call-ptr (.free-pool services) (cast (ptr u8) info)))
                   (when (and usable (= (call-ptr (.set-mode graphics) graphics id) 0))

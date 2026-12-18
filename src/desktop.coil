@@ -72,9 +72,20 @@
 (defn clamp [(value i64) (maximum i64)] (-> i64)
   (cond (< value 0) 0 (> value maximum) maximum :else value))
 
+; The accelerated view occupies a column at the right edge.
+(defn side-x [] (-> i64)
+  (- (display/width) 272))
+
+(defn cube-y [(desktop (ptr Desktop))] (-> i64)
+  (if (.diagnostics desktop) 148 50))
+
 (defn place! [(desktop (ptr Desktop)) (x i64) (y i64)] (-> void)
-  (set! (.window-x desktop) (clamp x (- display/WIDTH CARD-WIDTH)))
-  (set! (.window-y desktop) (clamp y (- display/HEIGHT CARD-HEIGHT))))
+  (set! (.window-x desktop) (clamp x (- (display/width) CARD-WIDTH)))
+  (set! (.window-y desktop) (clamp y (- (display/height) CARD-HEIGHT))))
+
+(defn center-window! [(desktop (ptr Desktop))] (-> void)
+  (place! desktop (/ (- (display/width) CARD-WIDTH) 2)
+                  (/ (- (display/height) CARD-HEIGHT) 2)))
 
 (defn rectangle! [(pixels (ptr u32))
                   (x i64)
@@ -82,10 +93,10 @@
                   (width i64)
                   (height i64)
                   (color u32)] (-> void)
-  (let [left (clamp x display/WIDTH)
-        right (clamp (+ x width) display/WIDTH)
-        top (clamp y display/HEIGHT)
-        bottom (clamp (+ y height) display/HEIGHT)
+  (let [left (clamp x (display/width))
+        right (clamp (+ x width) (display/width))
+        top (clamp y (display/height))
+        bottom (clamp (+ y height) (display/height))
         pitch (display/pitch)
         pixel (display/pixel-color color)]
     (when (not (and (>= (* (- right left) (- bottom top)) 128)
@@ -218,12 +229,15 @@
         x (.window-x desktop)
         y (.window-y desktop)
         accent (if (.theme desktop) (: 0x00eda675 u32) (: 0x0077d8bb u32))
+        width (display/width)
+        height (display/height)
+        side (side-x)
         paper (: 0x00f2efdf u32)
         ink (: 0x0015222c u32)
         words
           (slice::new (cast (ptr u8) (field desktop text)) (.length desktop))]
-    (rectangle! pixels 0 0 display/WIDTH display/HEIGHT 0x001b2938)
-    (rectangle! pixels 0 0 display/WIDTH 4 accent)
+    (rectangle! pixels 0 0 (display/width) (display/height) 0x001b2938)
+    (rectangle! pixels 0 0 (display/width) 4 accent)
     (label! pixels 28 22 "COIL OS" 0x00e5eee9)
     (rectangle! pixels (+ x 8) (+ y 8) CARD-WIDTH CARD-HEIGHT 0x00121c27)
     (rectangle! pixels x y CARD-WIDTH CARD-HEIGHT paper)
@@ -253,39 +267,39 @@
     (when (> (len (.collector-status desktop)) 0)
       (let [status (.collector-status desktop)
             count (if (> (len status) 64) 64 (len status))]
-        (rectangle! pixels 18 378 924 24 0x001b2938)
-        (label! pixels 28 383 (slice::new (slice::data status) count) 0x00e5eee9)))
+        (rectangle! pixels 18 (- height 162) (- width 36) 24 0x001b2938)
+        (label! pixels 28 (- height 157) (slice::new (slice::data status) count) 0x00e5eee9)))
     (when (> (len (.radeon-resources desktop)) 0)
-      (rectangle! pixels 18 404 924 44 0x001b2938)
-      (label! pixels 28 407 (.radeon-resources desktop) 0x00e5eee9)
-      (label! pixels 28 428 (.radeon-mapping desktop) 0x00e5eee9))
+      (rectangle! pixels 18 (- height 136) (- width 36) 44 0x001b2938)
+      (label! pixels 28 (- height 133) (.radeon-resources desktop) 0x00e5eee9)
+      (label! pixels 28 (- height 112) (.radeon-mapping desktop) 0x00e5eee9))
     (when (> (len (.native-status desktop)) 0)
       (when (= (.native-cube desktop) 0)
-        (label! pixels 590 22
+        (label! pixels (- width 370) 22
                 (if (.native-initializing desktop) "RADEON 3D STARTING" "RADEON 3D UNAVAILABLE")
                 0x00e5eee9))
       (let [status (.native-status desktop)
             count (if (> (len status) 64) 64 (len status))]
-        (rectangle! pixels 18 449 924 31 0x001b2938)
-        (label! pixels 28 458 (slice::new (slice::data status) count) 0x00e5eee9)))
+        (rectangle! pixels 18 (- height 91) (- width 36) 31 0x001b2938)
+        (label! pixels 28 (- height 82) (slice::new (slice::data status) count) 0x00e5eee9)))
     (when (!= (.native-cube desktop) 0)
-      (label! pixels 688 22 "RADEON 3D" 0x00e5eee9)
-      (native-cube! pixels (.native-cube desktop) 688 50)
+      (label! pixels side 22 "RADEON 3D" 0x00e5eee9)
+      (native-cube! pixels (.native-cube desktop) side (cube-y desktop))
       (when (= (.native-status desktop) "")
-        (label! pixels 688 256 "F3 ROTATE" 0x00e5eee9)))
+        (label! pixels side 256 "F3 ROTATE" 0x00e5eee9)))
     (when (.gpu-visible desktop)
-      (label! pixels 752 22 "VIRGL 3D" 0x00e5eee9)
+      (label! pixels (- width 208) 22 "VIRGL 3D" 0x00e5eee9)
       (if (.gpu-image desktop)
           (for [y (range 0 64)]
             (for [x (range 0 64)]
               (let [color (virgl/pixel (cast u32 (+ (* (- 63 y) 64) x)))]
                 (rectangle! pixels
-                            (+ 752 (* x 3))
+                            (+ (- width 208) (* x 3))
                             (+ 48 (* y 3))
                             3
                             3
                             (& color 0xffffff)))))
-          (rectangle! pixels 880 17 52 24 (& (.gpu-color desktop) 0xffffff))))
+          (rectangle! pixels (- width 80) 17 52 24 (& (.gpu-color desktop) 0xffffff))))
     (when (and (= (.passkey desktop) input/NO-PASSKEY)
                (or (= (xhci/bluetooth-input-kind) 3)
                    (> (len (.bluetooth-status desktop)) 0)))
@@ -297,46 +311,52 @@
                          "BLUETOOTH KEYBOARD AND MOUSE VERIFIED")
                        (.bluetooth-status desktop))
             (mut count) (if (> (len status) 40) 40 (len status))]
-        (rectangle! pixels 336 486 596 45 0x001b2938)
+        (rectangle! pixels (- width 624) (- height 54) 596 45 0x001b2938)
         (when (< count (len status))
           (while (and (> count 24) (!= (get status count) 32))
             (set! count (- count 1))))
-        (label! pixels 348 490 (slice::new (slice::data status) count) 0x00e5eee9)
+        (label! pixels (- width 612) (- height 50) (slice::new (slice::data status) count) 0x00e5eee9)
         (when (< count (len status))
           (let [start (if (= (get status count) 32) (+ count 1) count)
                 remaining (- (len status) start)]
-            (label! pixels 348 510
+            (label! pixels (- width 612) (- height 30)
                     (slice::new (index (slice::data status) start)
                                 (if (> remaining 40) 40 remaining))
                     0x00e5eee9)))))
     (when (or (= (.passkey desktop) input/SEARCH-KEYBOARD)
               (= (.passkey desktop) input/SEARCH-MOUSE))
-      (rectangle! pixels 196 214 568 103 0x00e5eee9)
-      (label! pixels 220 237
-              (if (= (.passkey desktop) input/SEARCH-KEYBOARD)
-                  "PUT YOUR KEYBOARD IN PAIRING MODE"
-                  "PUT YOUR MOUSE IN PAIRING MODE")
-              ink)
-      (label! pixels 220 270 "SEARCHING FOR BLUETOOTH INPUT" ink))
+      (let [left (/ (- width 568) 2)
+            top (/ (- height 103) 2)]
+        (rectangle! pixels left top 568 103 0x00e5eee9)
+        (label! pixels (+ left 24) (+ top 23)
+                (if (= (.passkey desktop) input/SEARCH-KEYBOARD)
+                    "PUT YOUR KEYBOARD IN PAIRING MODE"
+                    "PUT YOUR MOUSE IN PAIRING MODE")
+                ink)
+        (label! pixels (+ left 24) (+ top 56) "SEARCHING FOR BLUETOOTH INPUT" ink)))
     (when (< (.passkey desktop) input/NO-PASSKEY)
       (let [(mut digits) (zeroed (array u8 6))
             text (cast (ptr u8) (mut digits))
-            (mut remaining) (.passkey desktop)]
+            (mut remaining) (.passkey desktop)
+            left (/ (- width 568) 2)
+            top (/ (- height 124) 2)]
         (for [i (range 0 6)]
           (store! (index text (- 5 i)) (+ 48 (cast u8 (% remaining 10))))
           (set! remaining (/ remaining 10)))
-        (rectangle! pixels 196 206 568 124 0x00e5eee9)
-        (label! pixels 220 227 "TYPE THIS CODE ON THE KEYBOARD" ink)
-        (label! pixels 220 257 (slice::new text 6) ink)
-        (label! pixels 220 287 "THEN PRESS ENTER" ink)))
+        (rectangle! pixels left top 568 124 0x00e5eee9)
+        (label! pixels (+ left 24) (+ top 21) "TYPE THIS CODE ON THE KEYBOARD" ink)
+        (label! pixels (+ left 24) (+ top 51) (slice::new text 6) ink)
+        (label! pixels (+ left 24) (+ top 81) "THEN PRESS ENTER" ink)))
     (when (or (.input-ready desktop) (xhci/mouse-active?) (!= (& (xhci/bluetooth-input-kind) 2) 0))
       (cursor! pixels (.cursor-x desktop) (.cursor-y desktop)))
     (display/flip!)))
 
+(const MAX-DIAGNOSTIC-ROWS 128)
+
 (defn diagnostic-lines! [(pixels (ptr u32)) (history (slice u8)) (columns i64)] (-> void)
-  (let [rows 22
-        (mut starts) (zeroed (array i64 22))
-        (mut counts) (zeroed (array i64 22))
+  (let [rows (clamp (/ (- (display/height) 130) 18) MAX-DIAGNOSTIC-ROWS)
+        (mut starts) (zeroed (array i64 128))
+        (mut counts) (zeroed (array i64 128))
         (mut line) 0
         (mut start) 0]
     (while (< start (len history))
@@ -359,18 +379,21 @@
 (defn render-diagnostics! [(desktop (ptr Desktop))] (-> bool)
   (let [pixels (display/back-buffer)
         status (.native-status desktop)
-        collector (.collector-status desktop)]
-    (rectangle! pixels 0 0 display/WIDTH display/HEIGHT 0x001b2938)
-    (rectangle! pixels 0 0 display/WIDTH 4 0x0077d8bb)
+        collector (.collector-status desktop)
+        side (side-x)
+        columns (/ (- (display/width) 56) 14)
+        beside-cube (/ (- side 44) 14)]
+    (rectangle! pixels 0 0 (display/width) (display/height) 0x001b2938)
+    (rectangle! pixels 0 0 (display/width) 4 0x0077d8bb)
     (label! pixels 28 22 "COIL OS DIAGNOSTICS" 0x0077d8bb)
-    (label! pixels 28 50 (slice::new (slice::data status) (clamp (len status) 64)) 0x00e5eee9)
-    (label! pixels 28 73 (slice::new (slice::data collector) (clamp (len collector) 64)) 0x00e5eee9)
-    (rectangle! pixels 28 99 904 1 0x0077d8bb)
+    (label! pixels 28 50 (slice::new (slice::data status) (clamp (len status) columns)) 0x00e5eee9)
+    (label! pixels 28 73 (slice::new (slice::data collector) (clamp (len collector) columns)) 0x00e5eee9)
+    (rectangle! pixels 28 99 (- (display/width) 56) 1 0x0077d8bb)
     (let [cube (.native-cube desktop)]
-      (diagnostic-lines! pixels (debug/history) (if (= cube 0) 64 46))
+      (diagnostic-lines! pixels (debug/history) (if (= cube 0) columns beside-cube))
       (when (!= cube 0)
-        (label! pixels 688 122 "RADEON 3D" 0x0077d8bb)
-        (native-cube! pixels cube 688 148)))
+        (label! pixels side 122 "RADEON 3D" 0x0077d8bb)
+        (native-cube! pixels cube side (cube-y desktop))))
     (set! (.diagnostic-revision desktop) (debug/revision))
     (display/flip!)))
 
@@ -396,9 +419,9 @@
     (set! (.passkey desktop) input/NO-PASSKEY)
     (input/pairing-display! (fnptr-of show-pairing-passkey!))
     (input/pairing-input! (fnptr-of process-pairing-input!))
-    (set! (.cursor-x desktop) 480)
-    (set! (.cursor-y desktop) 270)
-    (place! desktop 230 152)
+    (set! (.cursor-x desktop) (/ (display/width) 2))
+    (set! (.cursor-y desktop) (/ (display/height) 2))
+    (center-window! desktop)
     (set! (.active desktop) (render! desktop))
     (when (and probe-input (ps2/initialize!))
       (set! (.input-ready desktop) true)
@@ -444,6 +467,7 @@
   (let [x (.window-x desktop)
         y (.window-y desktop)]
     (case usage
+      0x3a (do (set! (.diagnostics desktop) (not (.diagnostics desktop))) true)
       0x3c
         (if (or (= (.native-cube desktop) 0) (!= (.native-status desktop) ""))
             false
@@ -452,7 +476,7 @@
       0x51 (do (place! desktop x (+ y 12)) true)
       0x50 (do (place! desktop (- x 12) y) true)
       0x4f (do (place! desktop (+ x 12) y) true)
-      0x29 (do (place! desktop 230 152) true)
+      0x29 (do (center-window! desktop) true)
       0x2b (do (set! (.theme desktop) (not (.theme desktop))) true)
       0x2a
         (if (> (.length desktop) 0)
@@ -470,8 +494,8 @@
 
 (defn pointer! [(desktop (ptr Desktop)) (dx i64) (dy i64) (buttons u8)]
   (-> bool)
-  (let [x (clamp (+ (.cursor-x desktop) dx) (- display/WIDTH 1))
-        y (clamp (+ (.cursor-y desktop) dy) (- display/HEIGHT 1))
+  (let [x (clamp (+ (.cursor-x desktop) dx) (- (display/width) 1))
+        y (clamp (+ (.cursor-y desktop) dy) (- (display/height) 1))
         left (!= (& buttons 1) 0)
         changed
           (or (!= x (.cursor-x desktop))
@@ -481,10 +505,10 @@
         local-y (- y (.window-y desktop))]
     (set! (.cursor-x desktop) x)
     (set! (.cursor-y desktop) y)
-    (let [top (if (.diagnostics desktop) 148 50)]
+    (let [top (cube-y desktop) side (side-x)]
       (when (and left (not (.left-down desktop)) (!= (.native-cube desktop) 0)
                  (= (.native-status desktop) "")
-                 (>= x 688) (< x (+ 688 (* native-cube/WIDTH 2)))
+                 (>= x side) (< x (+ side (* native-cube/WIDTH 2)))
                  (>= y top) (< y (+ top (* native-cube/HEIGHT 2))))
         (set! (.native-rotation desktop) true)
         (set! (.left-down desktop) true)))
@@ -624,6 +648,8 @@
 (defn show-native-cube! [(address u64)] (-> void)
   (let [desktop (state)]
     (when (and (.active desktop) (!= address 0))
+      ; The first verified frame ends bring-up. F1 returns to the log.
+      (when (= (.native-cube desktop) 0) (set! (.diagnostics desktop) false))
       (set! (.native-cube desktop) address)
       (set! (.native-status desktop) "")
       (set! (.native-initializing desktop) false)
