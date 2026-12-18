@@ -1,0 +1,361 @@
+(module pci)
+(import "coil.cc" :as cc)
+(import "acpi" :as acpi)
+(import "paging" :as paging)
+(import "coil.primitive" :as primitive)
+
+(export report-devices!
+        find-device!
+        find-class!
+        find-next-class!
+        find-next-device!
+        Address
+        config-read
+        config-write!
+        read-config
+        write-config!
+        memory-bar
+        firmware-bar-size
+        resizable-bar-size
+        verify-resizable-bar!
+        register-firmware-bar!
+        probe-memory-bar32-size!
+        aperture-size!
+        out8!
+        in8
+        in32)
+
+(defcc port-write :params [rdx rax] :clobber [] :lower (cc/Lowering/Shim))
+
+(defcc port-read :params [rdx] :ret rax :clobber [rax] :lower (cc/Lowering/Shim))
+
+(defn out32! :cc port-write :inline (Always) [(port u16) (value u32)] (-> void)
+  (primitive/machine-code (X86_64) 0xef))  ; out dx, eax
+
+(defn in32 :cc port-read :inline (Always) [(port u16)] (-> u32)
+  (primitive/machine-code (X86_64) 0xed))  ; in eax, dx
+
+(defn out8! :cc port-write :inline (Always) [(port u16) (value u8)] (-> void)
+  (primitive/machine-code (X86_64) 0xee))  ; out dx, al
+
+(defn in8 :cc port-read :inline (Always) [(port u16)] (-> u8)
+  (primitive/machine-code (X86_64) 0xec))  ; in al, dx
+
+(defn select-config! [(bus u32) (device u32) (function u32) (offset u32)]
+  (-> void)
+  ; PCI configuration mechanism 1, segment zero, on the boot CPU.
+  (out32! 0xcf8
+          (| 0x80000000
+             (| (<< bus 16) (| (<< device 11) (| (<< function 8) offset))))))
+
+(defn dword-address? [(bus u32) (device u32) (function u32) (offset u32)] (-> bool)
+  (and (< bus 256) (< device 32) (< function 8) (< offset 4096) (= (& offset 3) 0)))
+
+(defn config-read [(bus u32) (device u32) (function u32) (offset u32)] (-> u32)
+  (if (not (dword-address? bus device function offset))
+      0xffffffff
+      (let [address (acpi/ecam-address bus device function offset)]
+        (cond (and (!= address 0) (paging/identity-mapped? address))
+                (primitive/volatile-load u32 (cast (ptr u32) address))
+              (<= offset 252)
+                (do (select-config! bus device function offset) (in32 0xcfc))
+              :else 0xffffffff))))
+
+(defn config-write! [(bus u32) (device u32) (function u32)
+                     (offset u32) (value u32)] (-> void)
+  (when (dword-address? bus device function offset)
+    (let [address (acpi/ecam-address bus device function offset)]
+      (cond (and (!= address 0) (paging/writable-identity? address))
+              (primitive/volatile-store! (cast (ptr u32) address) value)
+            (<= offset 252)
+              (do (select-config! bus device function offset) (out32! 0xcfc value))))))
+
+(defn debug! [(byte u8)] (-> void)
+  (out8! 0xe9 byte))
+
+(defn text! [(message (slice u8))] (-> void)
+  (for byte message (debug! byte)))
+
+(defn hex! [(value u32) (digits i64)] (-> void)
+  (let [(mut remaining) digits]
+    (while (> remaining 0)
+      (set! remaining (- remaining 1))
+      (let [digit (cast u8 (& (>> value (cast u32 (* remaining 4))) 15))]
+        (debug! (if (< digit 10) (+ 48 digit) (+ 87 digit)))))))
+
+(defn present? [(id u32)] (-> bool)
+  (!= (& id 0xffff) 0xffff))
+
+(defn report-virtio-capabilities! [(bus u32) (device u32) (function u32)]
+  (-> void)
+  (when (!= (& (config-read bus device function 4) 0x00100000) 0)
+    (let [(mut offset) (& (config-read bus device function 0x34) 0xfc)
+          (mut remaining) 48]
+      ; The conventional capability list cannot contain more than 48 aligned
+      ; entries. Bound the walk even if firmware exposes a cyclic list.
+      (while (and (>= offset 0x40) (> remaining 0))
+        (let [header (config-read bus device function offset)
+              length (& (>> header 16) 0xff)
+              kind (>> header 24)]
+          (when (and (= (& header 0xff) 9)
+                     (>= length 16)
+                     (<= (+ offset length) 256)
+                     (>= kind 1)
+                     (<= kind 4))
+            (text! "  VirtIO capability ")
+            (hex! kind 2)
+            (text! " BAR ")
+            (hex! (& (config-read bus device function (+ offset 4)) 0xff) 2)
+            (text! " offset ")
+            (hex! (config-read bus device function (+ offset 8)) 8)
+            (text! " length ")
+            (hex! (config-read bus device function (+ offset 12)) 8)
+            (debug! 10))
+          (set! offset (& (>> header 8) 0xfc)))
+        (set! remaining (- remaining 1))))))
+
+(defn report-function! [(bus u32) (device u32) (function u32) (id u32)]
+  (-> void)
+  (let [class (>> (config-read bus device function 8) 8)]
+    (text! "PCI ")
+    (hex! bus 2)
+    (debug! 58)
+    (hex! device 2)
+    (debug! 46)
+    (hex! function 1)
+    (debug! 32)
+    (hex! (& id 0xffff) 4)
+    (debug! 58)
+    (hex! (>> id 16) 4)
+    (text! " class ")
+    (hex! class 6)
+    (debug! 10)
+    (when (= id 0x10411af4)
+      (report-virtio-capabilities! bus device function))))
+
+(defstruct Address [(bus u32) (slot u32) (function u32)])
+
+(defn function-count [(bus u32) (slot u32)] (-> i64)
+  (if (= (& (config-read bus slot 0 12) 0x00800000) 0) 1 8))
+
+(defn find! [(wanted u32) (by-class bool) (first u32) (address (ptr Address))] (-> bool)
+  (block :found
+    (let [first-bus (cast i64 (>> first 8))]
+      (for bus-number (range first-bus 256)
+        (for slot-number (range (if (= bus-number first-bus) (cast i64 (& (>> first 3) 31)) 0) 32)
+          (let [bus (cast u32 bus-number)
+                slot (cast u32 slot-number)
+                id (config-read bus slot 0 0)]
+            (when (present? id)
+              (for number (range 0 (function-count bus slot))
+                (let [function (cast u32 number)
+                      function-id
+                        (if (= function 0) id (config-read bus slot function 0))]
+                  (when (and (>= (| (<< bus 8) (| (<< slot 3) function)) first)
+                             (present? function-id)
+                             (= (if by-class
+                                    (>> (config-read bus slot function 8) 8)
+                                    function-id)
+                                wanted))
+                    (set! (.bus address) bus)
+                    (set! (.slot address) slot)
+                    (set! (.function address) function)
+                    (return-from :found true)))))))))
+    false))
+
+(defn find-device! [(wanted u32) (address (ptr Address))] (-> bool)
+  (find! wanted false 0 address))
+
+(defn find-class! [(wanted u32) (address (ptr Address))] (-> bool)
+  (find! wanted true 0 address))
+
+(defn find-next-device! [(wanted u32) (address (ptr Address))] (-> bool)
+  (let [current (| (<< (.bus address) 8) (| (<< (.slot address) 3) (.function address)))]
+    (find! wanted false (+ current 1) address)))
+
+(defn find-next-class! [(wanted u32) (address (ptr Address))] (-> bool)
+  (let [current (| (<< (.bus address) 8) (| (<< (.slot address) 3) (.function address)))]
+    (find! wanted true (+ current 1) address)))
+
+(defn report-devices! [] (-> void)
+  (for bus-number (range 0 256)
+    (for device-number (range 0 32)
+      (let [bus (cast u32 bus-number)
+            device (cast u32 device-number)
+            id (config-read bus device 0 0)]
+        (when (present? id)
+          (report-function! bus device 0 id)
+          (for function-number (range 1 (function-count bus device))
+            (let [function (cast u32 function-number)
+                  function-id (config-read bus device function 0)]
+              (when (present? function-id)
+                (report-function! bus device function function-id)))))))))
+
+(defn read-config [(address pci/Address) (reg u32)] (-> u32)
+  (pci/config-read (.bus address) (.slot address) (.function address) reg))
+
+(defn write-config! [(address pci/Address) (reg u32) (value u32)] (-> void)
+  (pci/config-write! (.bus address)
+                     (.slot address)
+                     (.function address)
+                     reg
+                     value))
+
+; Read a firmware-assigned memory BAR without disturbing device decoding.
+(defstruct FirmwareBar [(id u32) (number u32) (base u64) (length u64)])
+
+(defn bar-record [(position i64)] (-> (ptr FirmwareBar))
+  (index (cast (ptr FirmwareBar)
+               (primitive/alloc-static (array FirmwareBar 64)))
+         position))
+
+(defn register-firmware-bar! [(id u32) (number u32) (base u64) (length u64)]
+  (-> void)
+  (block :done
+    (when (or (= base 0) (= length 0)) (return-from :done (do)))
+    (for i (range 0 64)
+      (let [record (bar-record i)]
+        (when (or (= (.id record) 0)
+                  (and (= (.id record) id)
+                       (= (.number record) number)
+                       (= (.base record) base)))
+          (store! record
+                  (FirmwareBar
+                    :id id
+                    :number number
+                    :base base
+                    :length length))
+          (return-from :done (do)))))))
+
+(defn firmware-bar-size [(address Address) (number u32) (base u64)] (-> u64)
+  (let [id (read-config address 0)]
+    (block :found
+      (for i (range 0 64)
+        (let [record (bar-record i)]
+          (when (and (= (.id record) id)
+                     (= (.number record) number)
+                     (= (.base record) base))
+            (return-from :found (.length record)))))
+      0)))
+
+(defn sized-resizable-bar [(capability u32) (control u32) (base u64)] (-> u64)
+  (let [encoding (& (>> control 8) 31)]
+    (if (or (= base 0) (= capability 0xffffffff) (= control 0xffffffff)
+            (> encoding 27) (= (& (>> capability 4) (<< (: 1 u32) encoding)) 0))
+        0
+        (let [size (<< (: 0x100000 u64) (cast u64 encoding))]
+          (if (= (& base (- size 1)) 0) size 0)))))
+
+; Read the current size without changing the BAR or probing with all ones.
+(defn resizable-bar-size [(address Address) (number u32) (base u64)] (-> u64)
+  (block :result
+    (when (or (> number 5) (= base 0)) (return-from :result 0))
+    (let [(mut offset) (: 0x100 u32)]
+      (for visited (range 0 960)
+        (when (or (< offset 0x100) (> offset 0xffc) (!= (& offset 3) 0)) (break))
+        (let [header (read-config address offset)]
+          (when (or (= header 0) (= header 0xffffffff)) (break))
+          (when (= (& header 0xffff) 0x15)
+            (when (> offset 0xff4) (break))
+            (let [count (& (>> (read-config address (+ offset 8)) 5) 7)
+                  next (>> header 20)
+                  end (if (= next 0) (: 0x1000 u32) next)]
+              (when (or (= count 0) (> count 6) (> (+ (+ offset 4) (* count 8)) end))
+                (break))
+              (for i (range 0 (cast i64 count))
+                (let [cap (+ offset 4 (* (cast u32 i) 8))
+                      control (read-config address (+ cap 4))]
+                  (when (= (& control 7) number)
+                    (return-from :result
+                      (sized-resizable-bar (read-config address cap) control base))))))
+            (break))
+          (set! offset (>> header 20)))))
+    0))
+
+(defn verify-resizable-bar! [] (-> bool)
+  (and (dword-address? 255 31 7 4092)
+       (not (dword-address? 256 0 0 0))
+       (not (dword-address? 0 32 0 0))
+       (not (dword-address? 0 0 8 0))
+       (not (dword-address? 0 0 0 4096))
+       (not (dword-address? 0 0 0 255))
+       (= (sized-resizable-bar 0x1000 0x800 0x800000000) 0x10000000)
+       (= (sized-resizable-bar 0x1000 0x700 0x800000000) 0)
+       (= (sized-resizable-bar 0x1000 0x800 0x800001000) 0)
+       (= (sized-resizable-bar 0xffffffff 0xffffffff 0x800000000) 0)))
+
+(defn memory-bar [(address Address) (number u32)] (-> u64)
+  (if (> number 5)
+      0
+      (let [offset (+ 0x10 (* number 4))
+            low (read-config address offset)
+            kind (& low 7)]
+        (cond (= low 0xffffffff) 0
+              (= kind 0) (cast u64 (& low 0xfffffff0))
+              (and (= kind 4) (< number 5))
+                (| (cast u64 (& low 0xfffffff0))
+                   (<< (cast u64 (read-config address (+ offset 4))) 32))
+              :else 0))))
+
+(defn probe-memory-bar32-size! [(address Address) (number u32)] (-> u64)
+  (block :result
+    (when (> number 5) (return-from :result 0))
+    (let [reg (+ 0x10 (* number 4))
+          saved (read-config address reg)
+          command (& (read-config address 4) 0xffff)]
+      (when (or (= (& saved 0xfffffff0) 0) (!= (& saved 7) 0)
+                (= command 0xffff))
+        (return-from :result 0))
+      ; Suppress memory decoding and bus mastering during the sizing cycle.
+      ; Write zero to the adjacent write-one-to-clear PCI status bits.
+      (write-config! address 4 (& command 0xfff9))
+      (let [size (if (= (& (read-config address 4) 6) 0)
+                     (aperture-size! address reg saved)
+                     (: 0 u32))]
+        (write-config! address 4 command)
+        (if (and (!= size 0) (= (& size (- size 1)) 0)
+                 (= (& saved (& (- size 1) 0xfffffff0)) 0)
+                 (= (read-config address reg) saved)
+                 (= (& (read-config address 4) 0xffff) command))
+            (cast u64 size)
+            0)))))
+
+(export probe-memory-bar64-size!)
+
+; Only use before any driver owns the function. Restore both dwords
+; before re-enabling address decoding and DMA.
+(defn probe-memory-bar64-size! [(address Address) (number u32)] (-> u64)
+  (block :result
+    (when (>= number 5) (return-from :result 0))
+    (let [reg (+ 0x10 (* number 4))
+          low (read-config address reg)
+          high (read-config address (+ reg 4))
+          original (memory-bar address number)
+          command (& (read-config address 4) 0xffff)]
+      (when (or (= original 0) (!= (& low 7) 4) (= command 0xffff))
+        (return-from :result 0))
+      (write-config! address 4 (& command 0xfff9))
+      (let [mask (if (= (& (read-config address 4) 6) 0)
+                     (do
+                       (write-config! address reg 0xffffffff)
+                       (write-config! address (+ reg 4) 0xffffffff)
+                       (let [value (| (cast u64 (& (read-config address reg) 0xfffffff0))
+                                      (<< (cast u64 (read-config address (+ reg 4))) 32))]
+                         (write-config! address (+ reg 4) high)
+                         (write-config! address reg low)
+                         value))
+                     (: 0 u64))
+            size (- (: 0 u64) mask)]
+        (write-config! address 4 command)
+        (if (and (!= size 0) (= (& size (- size 1)) 0) (= (& original (- size 1)) 0)
+                 (= (memory-bar address number) original)
+                 (= (& (read-config address 4) 0xffff) command))
+            size
+            0)))))
+
+(defn aperture-size! [(address pci/Address) (reg u32) (saved u32)] (-> u32)
+  ; Called while PCI memory decoding is disabled.
+  (write-config! address reg 0xffffffff)
+  (let [mask (& (read-config address reg) 0xfffffff0)]
+    (write-config! address reg saved)
+    (+ (^ mask 0xffffffff) 1)))

@@ -1,0 +1,175 @@
+(module hid-pointer)
+(import "hid-descriptor" :as descriptor)
+(import "input" :as input)
+
+(export Layout compile-layout decode verify!)
+
+(defstruct Field [(offset i64) (width i64)])
+
+(defstruct Layout
+  [(bits i64) (x Field) (y Field) (left i64) (right i64) (middle i64)])
+
+(defstruct Global [(page u32) (signed bool) (width i64) (count i64) (id u32)])
+
+(defstruct Local
+  [(count i64) (usages (array u32 32)) (minimum u32) (maximum u32) (range bool)])
+
+(defn unsigned-value [(bytes (slice u8)) (start i64) (size i64)] (-> u32)
+  (let [(mut value) (: 0 u32)]
+    (for i (range 0 size)
+      (set! value (| value (<< (cast u32 (get bytes (+ start i))) (cast u32 (* i 8))))))
+    value))
+
+(defn usage [(page u32) (value u32) (size i64)] (-> u32)
+  (if (= size 4) value (| (<< page 16) value)))
+
+(defn usage-at [(local (ptr Local)) (position i64)] (-> u32)
+  (let [list (cast (ptr u32) (field local usages))]
+    (cond (< position (.count local)) (load (index list position))
+          (.range local)
+            (let [range-index (- position (.count local))
+                  low (.minimum local)
+                  high (.maximum local)]
+              (if (and (>= high low) (= (>> high 16) (>> low 16)))
+                  (if (<= range-index (cast i64 (- high low)))
+                      (+ low (cast u32 range-index))
+                      high)
+                  0))
+          (> (.count local) 0) (load (index list (- (.count local) 1)))
+          :else 0)))
+
+(defn record-fields! [(layout (ptr Layout)) (global Global) (local (ptr Local))
+                       (flags u32) (mouse bool)] (-> bool)
+  (let [width (.width global) count (.count global) first (.bits layout)]
+    (if (or (< width 1) (> width 32) (< count 1) (> count (/ (- 512 first) width)))
+        false
+        (do
+          (set! (.bits layout) (+ first (* width count)))
+          (when (and mouse (= (& flags 3) 2))
+            (for i (range 0 count)
+              (let [id (usage-at local i)
+                    offset (+ first (* i width))]
+                (if (and (.signed global) (!= (& flags 4) 0))
+                    (cond (= id 0x10030) (set! (.x layout) (Field :offset offset :width width))
+                          (= id 0x10031) (set! (.y layout) (Field :offset offset :width width)))
+                    (when (= width 1)
+                      (cond (= id 0x90001) (set! (.left layout) (+ offset 1))
+                            (= id 0x90002) (set! (.right layout) (+ offset 1))
+                            (= id 0x90003) (set! (.middle layout) (+ offset 1))))))))
+          true))))
+
+(defn compile-layout [(bytes (slice u8)) (report-id u8)] (-> (Option Layout))
+  (block :result
+    (when (not (descriptor/input-descriptor? bytes)) (return-from :result (None)))
+    (let [(mut values) (zeroed Global)
+          (mut short) (zeroed Local)
+          local (cast (ptr Local) (mut short))
+          (mut globals) (zeroed (array Global 8))
+          stack (cast (ptr Global) (mut globals))
+          (mut level) 0
+          (mut depth) 0
+          (mut mouse-depth) 0
+          (mut offset) 0
+          (mut pointer) (zeroed Layout)]
+      (while (< offset (len bytes))
+        (let [prefix (get bytes offset)]
+          (if (= prefix 0xfe)
+              (set! offset (+ offset 3 (cast i64 (get bytes (+ offset 1)))))
+              (let [length (& prefix 3)
+                    size (if (= length 3) 4 (cast i64 length))
+                    tag (& prefix 0xfc)
+                    value (unsigned-value bytes (+ offset 1) size)]
+                (cond (= tag 4) (set! (.page (mut values)) (& value 0xffff))
+                      (= tag 0x14)
+                        (set! (.signed (mut values))
+                              (and (> size 0)
+                                   (!= (& value (<< (: 1 u32) (cast u32 (- (* size 8) 1)))) 0)))
+                      (= tag 0x74) (set! (.width (mut values)) (cast i64 value))
+                      (= tag 0x84)
+                        (do
+                          (when (or (= value 0) (> value 255)) (return-from :result (None)))
+                          (set! (.id (mut values)) value))
+                      (= tag 0x94) (set! (.count (mut values)) (cast i64 value))
+                      (= tag 0xa4)
+                        (do
+                          (when (= level 8) (return-from :result (None)))
+                          (store! (index stack level) values)
+                          (set! level (+ level 1)))
+                      (= tag 0xb4)
+                        (do (set! level (- level 1)) (set! values (load (index stack level))))
+                      (= tag 8)
+                        (do
+                          (when (= (.count local) 32) (return-from :result (None)))
+                          (store! (index (cast (ptr u32) (field local usages)) (.count local))
+                                  (usage (.page (mut values)) value size))
+                          (set! (.count local) (+ (.count local) 1)))
+                      (= tag 0x18)
+                        (set! (.minimum local) (usage (.page (mut values)) value size))
+                      (= tag 0x28)
+                        (do
+                          (set! (.maximum local) (usage (.page (mut values)) value size))
+                          (set! (.range local) true))
+                      (= tag 0xa0)
+                        (do
+                          (set! depth (+ depth 1))
+                          (when (and (= mouse-depth 0) (= value 1) (= (usage-at local 0) 0x10002))
+                            (set! mouse-depth depth)))
+                      (= tag 0xc0)
+                        (do
+                          (when (= depth mouse-depth) (set! mouse-depth 0))
+                          (set! depth (- depth 1)))
+                      (and (= tag 0x80) (= (.id (mut values)) (cast u32 report-id)))
+                        (when (not (record-fields! (mut pointer) values local value (> mouse-depth 0)))
+                          (return-from :result (None))))
+                ; Local items apply to the next Main item only.
+                (when (= (& prefix 12) 0) (store! local (zeroed Local)))
+                (set! offset (+ offset 1 size))))))
+      (if (and (> (.width (field (mut pointer) x)) 0)
+               (> (.width (field (mut pointer) y)) 0))
+          (Some pointer)
+          (None)))))
+
+(defn bits [(report (slice u8)) (offset i64) (width i64)] (-> i64)
+  (let [(mut result) 0]
+    (for i (range 0 width)
+      (let [position (+ offset i)
+            bit (& (>> (cast i64 (get report (/ position 8))) (% position 8)) 1)]
+        (set! result (| result (<< bit i)))))
+    result))
+
+(defn axis [(report (slice u8)) (field-value Field)] (-> i64)
+  (let [width (.width field-value)
+        raw (bits report (.offset field-value) width)
+        sign (<< 1 (- width 1))]
+    (- (^ raw sign) sign)))
+
+(defn button [(report (slice u8)) (offset i64)] (-> u8)
+  (if (= offset 0) 0 (cast u8 (bits report (- offset 1) 1))))
+
+; HoG notifications carry the associated report payload without its Report ID.
+(defn decode [(layout Layout) (report (slice u8))] (-> (Option input/Event))
+  (let [(mut selected) layout]
+    (if (!= (len report) (/ (+ (.bits (mut selected)) 7) 8))
+        (None)
+        (Some (input/Event/Pointer
+                (axis report (.x (mut selected)))
+                (axis report (.y (mut selected)))
+                (| (button report (.left (mut selected)))
+                   (| (<< (button report (.right (mut selected))) 1)
+                      (<< (button report (.middle (mut selected))) 2))))))))
+
+(defn verify! [] (-> bool)
+  (let [mouse
+          (: [5 1 9 2 161 1 133 2 5 9 25 1 41 3 21 0 37 1
+              117 1 149 3 129 2 117 5 149 1 129 1
+              5 1 9 48 9 49 22 0 248 38 255 7 117 12 149 2 129 6 192]
+             (slice u8))]
+    (match (compile-layout mouse 2)
+      (None [] false)
+      (Some [layout]
+        (match (decode layout (: [5 254 63 0] (slice u8)))
+          (None [] false)
+          (Some [event]
+            (match event
+              (input/Event/Pointer [x y buttons] (and (= x -2) (= y 3) (= buttons 5)))
+              (_ false))))))))

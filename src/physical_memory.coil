@@ -1,0 +1,285 @@
+(module physical-memory)
+(import "coil.primitive" :as primitive)
+(import "paging" :as paging)
+
+(export initialize! allocate! release! device-reservation? device-address-at-or-after above-firmware-memory? verify!)
+
+(const PAGE (: 4096 u64))
+
+(const LOW-MEMORY (: 0x100000 u64))
+
+(const TOP (: 0x0000800000000000 u64))
+
+(const FREE-CAPACITY 256)
+
+(const ALLOCATION-CAPACITY 256)
+
+(defstruct Range [(base u64) (end u64)])
+
+(defstruct Pool
+  [(ready bool)
+   (descriptor-map u64)
+   (descriptor-count i64)
+   (descriptor-stride u64)
+   (count i64)
+   (free (array Range 256))
+   (allocated (array Range 256))])
+
+(defn pool [] (-> (ptr Pool))
+  (primitive/alloc-static Pool))
+
+(defn free-at [(state (ptr Pool)) (index-number i64)] (-> (ptr Range))
+  (index (cast (ptr Range) (field state free)) index-number))
+
+(defn allocated-at [(state (ptr Pool)) (index-number i64)] (-> (ptr Range))
+  (index (cast (ptr Range) (field state allocated)) index-number))
+
+(defn remove-free! [(state (ptr Pool)) (position i64)] (-> void)
+  (let [next (- (.count state) 1)]
+    (for i (range position next)
+      (store! (free-at state i) (load (free-at state (+ i 1)))))
+    (set! (.count state) next)))
+
+(defn insert-free! [(state (ptr Pool)) (base u64) (end u64)] (-> bool)
+  (block
+    :result
+      (let [(mut at) 0
+            count (.count state)]
+        (while (and (< at count) (< (.base (free-at state at)) base))
+          (set! at (+ at 1)))
+        (when (or (and (> at 0) (> (.end (free-at state (- at 1))) base))
+                  (and (< at count) (> end (.base (free-at state at)))))
+          (return-from :result false))
+        (let [left (and (> at 0) (= (.end (free-at state (- at 1))) base))
+              right (and (< at count) (= end (.base (free-at state at))))]
+          (cond left
+                  (do
+                    (set! (.end (free-at state (- at 1)))
+                          (if right (.end (free-at state at)) end))
+                    (when right (remove-free! state at)))
+                right (set! (.base (free-at state at)) base)
+                (= count FREE-CAPACITY) (return-from :result false)
+                :else
+                  (do
+                    (let [(mut to) count]
+                      (while (> to at)
+                        (store! (free-at state to)
+                                (load (free-at state (- to 1))))
+                        (set! to (- to 1))))
+                    (store! (free-at state at) (Range :base base :end end))
+                    (set! (.count state) (+ count 1)))))
+        true)))
+
+(defn initialize! [(map (ptr u8)) (size u64) (stride u64) (version u32)]
+  (-> bool)
+  (block
+    :result
+      (let [state (pool)]
+        (when (.ready state) (return-from :result false))
+        (set! (.count state) 0)
+        (when (or (!= version 1)
+                  (< stride 40)
+                  (!= (& stride 7) 0)
+                  (!= (% size stride) 0)
+                  (> size 1048576))
+          (return-from :result false))
+        (for i (range 0 (cast i64 (/ size stride)))
+          (let [address (+ (cast u64 map) (* (cast u64 i) stride))
+                kind (load (cast (ptr u32) address))]
+            ; Keep loader, boot services, runtime, ACPI and device ranges reserved.
+            (when (= kind 7)
+              (let [first (load (cast (ptr u64) (+ address 8)))
+                    pages (load (cast (ptr u64) (+ address 24)))]
+                (when (and (< first TOP)
+                           (!= pages 0)
+                           (= (& first 4095) 0)
+                           (<= pages (/ (- TOP first) PAGE)))
+                  (let [base (if (< first LOW-MEMORY) LOW-MEMORY first)
+                        end (+ first (* pages PAGE))]
+                    (when (and (< base end) (not (insert-free! state base end)))
+                      (return-from :result false))))))))
+        (set! (.descriptor-map state) (cast u64 map))
+        (set! (.descriptor-count state) (cast i64 (/ size stride)))
+        (set! (.descriptor-stride state) stride)
+        (set! (.ready state) (> (.count state) 0))
+        (.ready state))))
+
+; The final UEFI memory map stays in loader-owned memory. Device allocations
+; may span adjacent reserved or MMIO descriptors, but never a hole.
+(defn above-firmware-memory? [(address u64)] (-> bool)
+  (block :result
+    (let [state (pool)]
+      (when (not (.ready state)) (return-from :result false))
+      (for i (range 0 (.descriptor-count state))
+        (let [descriptor (+ (.descriptor-map state) (* (cast u64 i) (.descriptor-stride state)))
+              base (load (cast (ptr u64) (+ descriptor 8)))
+              pages (load (cast (ptr u64) (+ descriptor 24)))]
+          (when (and (!= pages 0)
+                     (or (>= base address) (> pages (/ (- address base) PAGE))))
+            (return-from :result false)))))
+    true))
+
+(defn device-descriptor [(state (ptr Pool)) (i i64)] (-> Range)
+  (let [descriptor (+ (.descriptor-map state) (* (cast u64 i) (.descriptor-stride state)))
+        kind (load (cast (ptr u32) descriptor))
+        base (load (cast (ptr u64) (+ descriptor 8)))
+        pages (load (cast (ptr u64) (+ descriptor 24)))]
+    (if (and (or (= kind 0) (= kind 11)) (< base TOP) (= (& base 4095) 0)
+             (<= pages (/ (- TOP base) PAGE)))
+        (Range :base base :end (+ base (* pages PAGE)))
+        (zeroed Range))))
+
+(defn device-covers? [(state (ptr Pool)) (covered u64) (end u64)] (-> bool)
+  (block :result
+    (let [(mut next) covered]
+      (while (< next end)
+        (let [start next]
+          (for i (range 0 (.descriptor-count state))
+            (let [extent (device-descriptor state i)]
+              (when (and (<= (.base extent) next) (> (.end extent) next))
+                (set! next (.end extent)))))
+          (when (= start next) (return-from :result false)))))
+    true))
+
+(defn device-address-in-map [(state (ptr Pool)) (address u64) (bytes u64)
+                              (alignment u64) (ceiling u64)] (-> u64)
+  (block :result
+    (let [(mut best) ceiling
+          mask (- alignment 1)]
+      (when (or (not (.ready state)) (= bytes 0) (> ceiling TOP)
+                (>= address ceiling) (> bytes (- ceiling address))
+                (= alignment 0) (> alignment TOP) (!= (& alignment mask) 0))
+        (return-from :result 0))
+      (for i (range 0 (.descriptor-count state))
+        (let [extent (device-descriptor state i)
+              base (.base extent)
+              end (.end extent)
+              first (if (> base address) base address)
+              candidate (& (+ first mask) (^ mask 0xffffffffffffffff))]
+          (when (and (!= candidate 0) (< candidate best) (< candidate end)
+                     (<= bytes (- ceiling candidate))
+                     (device-covers? state end (+ candidate bytes)))
+            (set! best candidate))))
+      (if (= best ceiling) 0 best))))
+
+(defn device-address-at-or-after [(address u64) (bytes u64)
+                                  (alignment u64) (ceiling u64)] (-> u64)
+  (device-address-in-map (pool) address bytes alignment ceiling))
+
+(defn device-reservation? [(address u64) (bytes u64)] (-> bool)
+  (and (!= address 0) (= (device-address-at-or-after address bytes 1 TOP) address)))
+
+(defn empty-allocation [(state (ptr Pool))] (-> i64)
+  (block :result
+    (for i (range 0 ALLOCATION-CAPACITY)
+      (when (= (.base (allocated-at state i)) 0) (return-from :result i)))
+    -1))
+
+(defn writable-start [(low u64) (high u64) (bytes u64) (alignment u64)] (-> u64)
+  (block :result
+    (let [mask (- alignment 1)
+          (mut base) (& (+ low mask) (^ mask 0xffffffffffffffff))]
+      (while (and (< base high) (<= bytes (- high base)))
+        (let [end (+ base bytes)
+              (mut page) base]
+          (while (and (< page end) (paging/writable-identity? page))
+            (set! page (+ page PAGE)))
+          (when (= page end) (return-from :result base))
+          (set! base (& (+ page PAGE mask) (^ mask 0xffffffffffffffff))))))
+    0))
+
+; Single boot CPU. 'ceiling' is the exclusive end of the device's DMA window.
+(defn allocate! [(pages u64) (alignment u64) (ceiling u64)] (-> u64)
+  (block :result
+    (let [state (pool)
+          record (empty-allocation state)]
+      (when (or (not (.ready state))
+                (< record 0)
+                (= pages 0)
+                (> pages (/ TOP PAGE))
+                (< alignment PAGE)
+                (> alignment TOP)
+                (!= (& alignment (- alignment 1)) 0))
+        (return-from :result 0))
+      (let [bytes (* pages PAGE)]
+        (for i (range 0 (.count state))
+          (let [region (free-at state i)
+                low (.base region)
+                high (.end region)
+                base (writable-start low (if (< high ceiling) high ceiling) bytes alignment)
+                end (+ base bytes)]
+            (when (and (!= base 0)
+                       (or (= low base)
+                           (= high end)
+                           (< (.count state) FREE-CAPACITY)))
+              (cond (= low base)
+                      (if (= end high)
+                          (remove-free! state i)
+                          (set! (.base region) end))
+                    (= end high) (set! (.end region) base)
+                    :else
+                      (do
+                        (set! (.end region) base)
+                        (insert-free! state end high)))
+              (store! (allocated-at state record) (Range :base base :end end))
+              (return-from :result base))))))
+    0))
+
+(defn release! [(base u64)] (-> bool)
+  (block :result
+    (let [state (pool)]
+      (when (or (not (.ready state)) (= base 0)) (return-from :result false))
+      (for i (range 0 ALLOCATION-CAPACITY)
+        (let [record (allocated-at state i)]
+          (when (= (.base record) base)
+            (when (not (insert-free! state base (.end record)))
+              (return-from :result false))
+            (set! (.base record) 0)
+            (return-from :result true)))))
+    false))
+
+(defn verify-device-map! [] (-> bool)
+  (let [state (primitive/alloc-static Pool)
+        (mut descriptors) (zeroed (array u64 20))
+        data (cast (ptr u64) (mut descriptors))]
+    ; Descriptors are out of order. Two adjacent device ranges qualify,
+    ; but a range that extends into conventional memory cannot be used.
+    (store! (index data 0) (: 11 u64))
+    (store! (index data 1) (: 0x9000 u64))
+    (store! (index data 3) (: 8 u64))
+    (store! (index data 6) (: 0x2000 u64))
+    (store! (index data 8) (: 1 u64))
+    (store! (index data 10) (: 7 u64))
+    (store! (index data 11) (: 0x4000 u64))
+    (store! (index data 13) (: 4 u64))
+    (store! (index data 15) (: 11 u64))
+    (store! (index data 16) (: 0x3000 u64))
+    (store! (index data 18) (: 1 u64))
+    (set! (.ready state) true)
+    (set! (.descriptor-map state) (cast u64 data))
+    (set! (.descriptor-count state) 4)
+    (set! (.descriptor-stride state) 40)
+    (and (= (device-address-in-map state 0x1000 0x2000 0x2000 0x11000) 0x2000)
+         (= (device-address-in-map state 0x1000 0x3000 0x2000 0x11000) 0xa000)
+         (= (device-address-in-map state 0x4000 0x2000 0x2000 0xb000) 0)
+         (= (device-address-in-map state 0x1000 0x1000 0x1000 0x11000) 0x2000))))
+
+(defn verify! [] (-> bool)
+  (let [a (allocate! 2 65536 0x100000000)
+        b (allocate! 1 4096 0x100000000)]
+    (when (!= a 0)
+      (let [first (cast (ptr u64) a)
+            second (cast (ptr u64) (+ a PAGE))]
+        (primitive/volatile-store! first (: 0x12345678 u64))
+        (primitive/volatile-store! second (: 0x90abcdef u64))))
+    (let [valid
+            (and (!= a 0)
+                 (!= b 0)
+                 (= (& a 65535) 0)
+                 (or (< b a) (>= b (+ a (* PAGE 2))))
+                 (= (primitive/volatile-load u64 (cast (ptr u64) a)) 0x12345678)
+                 (= (primitive/volatile-load u64 (cast (ptr u64) (+ a PAGE)))
+                    0x90abcdef))
+          released-b (release! b)
+          released-a (release! a)]
+      (and valid released-a released-b (not (release! a)) (verify-device-map!)))))

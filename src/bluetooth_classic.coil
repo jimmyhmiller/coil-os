@@ -1,0 +1,224 @@
+(module bluetooth-classic)
+(import "bluetooth-le" :as wire)
+
+(export peer-matches? completed-handle boot-keyboard-report signal-data config-options inquiry-keyboard
+        NameProbe inquiry-name-probe remote-keyboard-name? verify!)
+
+(defn peer-matches? [(event (slice u8)) (offset i64) (peer u64)] (-> bool)
+  (block :result
+    (when (or (< offset 2) (> (+ offset 6) (len event)))
+      (return-from :result false))
+    (for i (range 0 6)
+      (when (!= (get event (+ offset i)) (cast u8 (>> peer (cast u64 (* i 8)))))
+        (return-from :result false)))
+    true))
+
+; Connection Complete carries the peer identifier independently of the
+; controller-assigned handle. Encode handle zero as one so zero means failure.
+(defn completed-handle [(event (slice u8)) (peer u64)] (-> u32)
+  (if (and (= (len event) 13) (= (get event 0) 3) (= (get event 1) 11)
+           (= (get event 2) 0) (= (get event 11) 1) (peer-matches? event 5 peer))
+      (let [handle (wire/word event 3)]
+        (if (<= handle 0xeff) (+ handle 1) 0))
+      0))
+
+(defn boot-keyboard-report [(packet (slice u8)) (handle u32) (cid u32)] (-> (slice u8))
+  (let [data (wire/channel-pdu packet handle cid)]
+    (if (and (= (len data) 10) (= (get data 0) 0xa1) (= (get data 1) 1))
+        (slice::new (index (slice::data data) 2) 8)
+        (zeroed (slice u8)))))
+
+(defn signal-data [(signal (slice u8)) (offset i64)] (-> (Option (slice u8)))
+  (if (or (< offset 0) (> offset (- (len signal) 4)) (= (get signal (+ offset 1)) 0))
+      (None)
+      (let [length (cast i64 (wire/word signal (+ offset 2)))]
+        (if (> length (- (len signal) (+ offset 4)))
+            (None)
+            (Some (slice::new (index (slice::data signal) (+ offset 4)) length))))))
+
+; Accept basic mode and the standard MTU/flush options. Return zero for
+; success, one for unacceptable known parameters, or 2 + byte offset
+; for an unknown mandatory option. Negative means the TLV was malformed.
+(defn config-options [(data (slice u8))] (-> i64)
+  (block :result
+    (let [(mut offset) 0]
+      (while (< offset (len data))
+        (when (> (+ offset 2) (len data)) (return-from :result -1))
+        (let [kind (get data offset)
+              type (& kind 0x7f)
+              count (cast i64 (get data (+ offset 1)))
+              first (+ offset 2)
+              end (+ first count)]
+          (when (> end (len data)) (return-from :result -1))
+          (cond (= type 1)
+                  (when (or (!= count 2) (< (wire/word data first) 48))
+                    (return-from :result 1))
+                (= type 2)
+                  (when (!= count 2) (return-from :result -1))
+                (= type 4)
+                  (when (or (!= count 9) (!= (get data first) 0))
+                    (return-from :result 1))
+                (= (& kind 0x80) 0) (return-from :result (+ offset 2)))
+          (set! offset end))))
+    0))
+
+; An Extended Inquiry Result has one response and a fixed 240-byte
+; EIR field after the address, class of device, clock offset and RSSI.
+(defn apple-keyboard-id? [(eir (slice u8))] (-> bool)
+  (block :result
+    (let [(mut offset) 0]
+      (while (< offset (len eir))
+        (let [count (cast i64 (get eir offset))
+              start (+ offset 1)
+              end (+ start count)]
+          (when (or (= count 0) (> end (len eir))) (break))
+          ; BR/EDR Device ID, USB-IF vendor namespace, Apple Magic Keyboard.
+          (when (and (= count 9) (= (get eir start) 0x10)
+                     (= (wire/word eir (+ start 1)) 2)
+                     (= (wire/word eir (+ start 3)) 0x05ac)
+                     (= (wire/word eir (+ start 5)) 0x0267))
+            (return-from :result true))
+          (set! offset end))))
+    false))
+
+(const MAGIC-KEYBOARD-NAMES
+  (: ["Magic Keyboard" "Magic Keyboard with Numeric Keypad"
+      "Magic Keyboard with Touch ID" "Magic Keyboard with Touch ID and Numeric Keypad"]
+     (slice (slice u8))))
+
+(defn advertised-keyboard-name? [(eir (slice u8))] (-> bool)
+  (block :result
+    (for name MAGIC-KEYBOARD-NAMES
+      (when (wire/advertisement-name? eir name) (return-from :result true)))
+    false))
+
+(defn inquiry-keyboard [(event (slice u8))] (-> u64)
+  (block :result
+    (when (or (!= (len event) 257) (!= (get event 0) 0x2f)
+              (!= (get event 1) 255) (!= (get event 2) 1))
+      (return-from :result 0))
+    (let [eir (slice::new (index (slice::data event) 17) 240)
+          (mut address) (: 0 u64)]
+      (when (not (or (advertised-keyboard-name? eir)
+                     (apple-keyboard-id? eir)))
+        (return-from :result 0))
+      (for i (range 0 6)
+        (set! address (| address (<< (cast u64 (get event (+ i 3))) (cast u64 (* i 8))))))
+      (if (= address 0) 0 (| address 0x2000000000000)))))
+
+(defstruct NameProbe [(peer u64) (page-mode u8) (clock-offset u32)])
+
+(defn inquiry-name-probe [(event (slice u8)) (record i64)] (-> (Option NameProbe))
+  (block :result
+    (let [length (len event)]
+      (when (or (< length 3) (!= (+ (cast i64 (get event 1)) 2) length))
+        (return-from :result (None)))
+      (let [count (cast i64 (get event 2))
+            payload (- length 3)
+            stride (cond (and (= (get event 0) 0x2f) (= count 1) (= payload 254)) 14
+                         (and (= (get event 0) 0x22) (= payload (* count 14))) 14
+                         (and (= (get event 0) 0x22) (= payload (* count 15))) 15
+                         :else 0)]
+        (when (or (= stride 0) (< record 0) (>= record count)) (return-from :result (None)))
+        (let [start (+ 3 (* record stride))
+              class (+ start (- stride 6))
+              mode (get event (+ start 6))
+              (mut address) (: 0 u64)]
+          (when (or (> mode 2) (= (& (get event class) 0x40) 0)
+                    (!= (& (get event (+ class 1)) 0x1f) 5))
+            (return-from :result (None)))
+          (for i (range 0 6)
+            (set! address (| address (<< (cast u64 (get event (+ start i))) (cast u64 (* i 8))))))
+          (when (!= address 0)
+            (return-from :result
+              (Some (NameProbe :peer (| address 0x2000000000000) :page-mode mode
+                               :clock-offset (| (wire/word event (+ class 3)) 0x8000))))))))
+    (None)))
+
+(defn remote-keyboard-name? [(event (slice u8)) (peer u64)] (-> bool)
+  (block :result
+    (when (not (and (= (len event) 257) (= (get event 0) 7) (= (get event 1) 255)
+                    (= (get event 2) 0) (peer-matches? event 3 peer)))
+      (return-from :result false))
+    (for name MAGIC-KEYBOARD-NAMES
+      (let [length (len name)]
+        (when (and (= (get event (+ 9 length)) 0)
+                   (= (slice::new (index (slice::data event) 9) length) name))
+          (return-from :result true))))
+    false))
+
+(defn report-map-end? [(packet (slice u8)) (attribute u32) (offset u32)] (-> bool)
+  (match (wire/report-map-page packet 1 attribute offset)
+    (Some [part] (= (len part) 0))
+    (None [] false)))
+
+(defn verify-name-probe! [] (-> bool)
+  (let [inquiry (: [34 29 2
+                    7 5 4 3 2 1 1 0 128 5 0 0 0 220
+                    6 5 4 3 2 1 2 0 64 5 0 52 18 220] (slice u8))
+        (mut event) (zeroed (array u8 257))
+        out (cast (ptr u8) (mut event))
+        packet (slice::new out 257)
+        name "Magic Keyboard with Touch ID and Numeric Keypad"]
+    (store! out (: 7 u8))
+    (store! (index out 1) (: 255 u8))
+    (for i (range 0 6) (store! (index out (+ i 3)) (get inquiry (+ i 17))))
+    (for i (range 0 (len name)) (store! (index out (+ i 9)) (get name i)))
+    (and (match (inquiry-name-probe inquiry 0) (None [] true) (_ false))
+         (match (inquiry-name-probe inquiry 1)
+           (Some [probe]
+             (and (= (.page-mode probe) 2) (= (.clock-offset probe) 0x9234)
+                  (remote-keyboard-name? packet (.peer probe))
+                  (not (remote-keyboard-name? packet (+ (.peer probe) 1)))))
+           (None [] false)))))
+
+(defn verify! [] (-> bool)
+  (let [event (: [3 11 0 0 0 6 5 4 3 2 1 1 0] (slice u8))
+        le-complete (: [62 19 1 0 5 0 0 1 6 5 4 3 2 1 24 0 0 0 144 1 0] (slice u8))
+        report (: [1 32 14 0 10 0 65 0 161 1 0 0 4 0 0 0 0 0] (slice u8))
+        (mut both) (zeroed wire/HidCharacteristics)
+        (mut keys) (zeroed wire/HidCharacteristics)]
+    (set! (.boot-keyboard (mut both)) 20)
+    (set! (.boot-mouse (mut both)) 25)
+    (set! (.boot-keyboard (mut keys)) 20)
+    (and (verify-name-probe!)
+         (= (wire/boot-input-kind both true) 2)
+         (= (wire/boot-input-kind both false) 1)
+         (= (wire/boot-input-kind keys true) 0)
+         (apple-keyboard-id? (: [4 9 75 69 89 9 16 2 0 172 5 103 2 0 1 0] (slice u8)))
+         (not (apple-keyboard-id? (: [9 16 1 0 172 5 103 2 0 1] (slice u8))))
+         (not (apple-keyboard-id? (: [9 16 2 0 172 5 103 2] (slice u8))))
+         (report-map-end? (: [1 32 9 0 5 0 4 0 1 12 42 0 11] (slice u8)) 42 22)
+         (not (report-map-end? (: [1 32 9 0 5 0 4 0 1 12 42 0 11] (slice u8)) 42 44))
+         (not (report-map-end? (: [1 32 9 0 5 0 4 0 1 12 42 0 7] (slice u8)) 43 44))
+         (report-map-end? (: [1 32 9 0 5 0 4 0 1 12 42 0 7] (slice u8)) 42 44)
+         (wire/stable-peer? 0x00010203040506)
+         (wire/stable-peer? 0x01c10203040506)
+         (not (wire/stable-peer? 0x01410203040506))
+         (not (wire/stable-peer? 0x01010203040506))
+         (= (wire/connection-handle le-complete 0x1010203040506) 6)
+         (= (wire/connection-handle le-complete 0x1010203040507) 0)
+         (= (wire/connection-handle le-complete 0x010203040506) 0)
+         (= (completed-handle event 0x010203040506) 1)
+         (= (completed-handle event 0x010203040507) 0)
+         (= (boot-keyboard-report report 1 65) (: [0 0 4 0 0 0 0 0] (slice u8)))
+         (= (len (boot-keyboard-report report 1 66)) 0)
+         (= (config-options (: [1 2 0 1 2 2 255 255 183 1 3] (slice u8))) 0)
+         (= (config-options (: [1 2 30 0] (slice u8))) 1)
+         (= (config-options (: [1 2 100 0 55 1 0] (slice u8))) 6)
+         (= (config-options (: [1 2 4] (slice u8))) -1)
+         (= (wire/named-peer
+              (: [62 32 2 2
+                  0 1 6 5 4 3 2 1 5 4 9 77 88 51 220
+                  4 1 6 5 4 3 2 1 5 4 9 77 88 51 220] (slice u8))
+              "MX3") 0x3010203040506)
+         (= (wire/named-peer
+              (: [62 32 2 2
+                  0 1 6 5 4 3 2 1 5 4 9 77 88 51 220
+                  4 1 7 5 4 3 2 1 5 4 9 77 88 51 220] (slice u8))
+              "MX3") wire/AMBIGUOUS-PEER)
+         (= (wire/named-peer
+              (: [62 17 2 1 4 1 6 5 4 3 2 1 5 4 8 77 88 51 220] (slice u8))
+              "MX3")
+            0x3010203040506)
+         (not (wire/advertisement-name? (: [3 8 77 88] (slice u8)) "MX3")))))

@@ -1,0 +1,62 @@
+(module hid-descriptor)
+
+(export input-descriptor?)
+
+(defn item-size [(prefix u8)] (-> i64)
+  (let [size (& prefix 3)]
+    (if (= size 3) 4 (cast i64 size))))
+
+; Validate item boundaries and the scope of collections and global state.
+; Require at least one non-constant Input item inside an application.
+(defn input-descriptor? [(descriptor (slice u8))] (-> bool)
+  (block
+    :result
+      (let [length (len descriptor)
+            (mut offset) 0
+            (mut collections) 0
+            (mut application-depth) 0
+            (mut globals) 0
+            (mut inputs) false]
+        (while (< offset length)
+          (let [prefix (get descriptor offset)]
+            (if (= prefix 0xfe)
+                (do
+                  (when (> (+ offset 3) length) (return-from :result false))
+                  (set! offset
+                        (+ offset 3 (cast i64 (get descriptor (+ offset 1)))))
+                  (when (> offset length) (return-from :result false)))
+                (let [size (item-size prefix)
+                      tag (& prefix 0xfc)
+                      data (+ offset 1)]
+                  (when (> (+ data size) length) (return-from :result false))
+                  (cond (= tag 0xa0)
+                          (do
+                            (when (!= size 1) (return-from :result false))
+                            (set! collections (+ collections 1))
+                            (when (and (= application-depth 0)
+                                       (= (get descriptor data) 1))
+                              (set! application-depth collections)))
+                        (= tag 0xc0)
+                          (do
+                            (when (or (!= size 0) (= collections 0))
+                              (return-from :result false))
+                            (when (= collections application-depth)
+                              (set! application-depth 0))
+                            (set! collections (- collections 1)))
+                        (= tag 0xa4)
+                          (do
+                            (when (!= size 0) (return-from :result false))
+                            (set! globals (+ globals 1)))
+                        (= tag 0xb4)
+                          (do
+                            (when (or (!= size 0) (= globals 0))
+                              (return-from :result false))
+                            (set! globals (- globals 1)))
+                        (= tag 0x80)
+                          (do
+                            (when (or (= size 0) (= application-depth 0))
+                              (return-from :result false))
+                            (when (= (& (get descriptor data) 1) 0)
+                              (set! inputs true))))
+                  (set! offset (+ data size))))))
+        (and inputs (= collections 0) (= globals 0)))))

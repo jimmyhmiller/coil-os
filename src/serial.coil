@@ -1,0 +1,57 @@
+(module serial)
+(import "pci" :as pci)
+(import "coil.primitive" :as primitive)
+
+(export initialize! write! text! read-byte ready? hex!)
+
+(defn active [] (-> (ptr bool))
+  (primitive/alloc-static bool))
+
+(defn initialize! [] (-> void)
+  ; The UART scratch register must retain both patterns. Unmapped I/O ports
+  ; can return a constant, even if that value resembles a line status.
+  (let [saved (pci/in8 0x3ff)]
+    (pci/out8! 0x3ff 0x5a)
+    (let [first (= (pci/in8 0x3ff) 0x5a)]
+      (pci/out8! 0x3ff 0xa5)
+      (store! (active) (and first (= (pci/in8 0x3ff) 0xa5))))
+    (pci/out8! 0x3ff saved))
+  (when (load (active))
+    (pci/out8! 0x3f9 0)
+    (pci/out8! 0x3fb 0x80)
+    (pci/out8! 0x3f8 1)
+    (pci/out8! 0x3f9 0)
+    (pci/out8! 0x3fb 3)
+    (pci/out8! 0x3fa 0xc7)
+    (pci/out8! 0x3fc 3)))
+
+(defn write! [(byte u8)] (-> void)
+  (block :done
+    (when (not (load (active))) (return-from :done (do)))
+    ; Serial logging starts before ACPI timers. Bound the I/O probes so a
+    ; UART that responds to detection but never drains cannot stall boot.
+    (for i (range 0 65536)
+      (let [status (pci/in8 0x3fd)]
+        (when (= status 0xff) (break))
+        (when (!= (& status 0x20) 0)
+          (pci/out8! 0x3f8 byte)
+          (return-from :done (do)))))
+    (store! (active) false)))
+
+(defn ready? [] (-> bool)
+  (and (load (active))
+       (let [status (pci/in8 0x3fd)]
+         (and (!= status 0xff) (!= (& status 1) 0)))))
+
+(defn read-byte [] (-> i64)
+  (if (ready?) (cast i64 (pci/in8 0x3f8)) -1))
+
+(defn text! [(text (slice u8))] (-> void)
+  (for byte text
+    (when (= byte 10) (write! 13))
+    (write! byte)))
+
+(defn hex! [(value u8)] (-> void)
+  (let [digits "0123456789abcdef"]
+    (write! (get digits (cast i64 (>> value 4))))
+    (write! (get digits (cast i64 (& value 15))))))

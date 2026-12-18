@@ -1,0 +1,86 @@
+(module clock)
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "pci" :as pci)
+(import "acpi" :as acpi)
+
+(export initialize! ready? calibrate! deadline deadline-us expired? delay-us! nonce timer-port)
+
+(defn cycles [] (-> u64)
+  (primitive/machine-code (X86_64)
+                          0x0f
+                          0x31  ; rdtsc
+                          0x48
+                          0xc1
+                          0xe2
+                          0x20  ; shl rdx, 32
+                          0x48
+                          0x09
+                          0xd0))  ; or rax, rdx
+
+(defn pm-port [] (-> (ptr u16))
+  (primitive/alloc-static u16))
+
+(defn tsc-frequency [] (-> (ptr u64))
+  (primitive/alloc-static u64))
+
+(defn calibrate! [(stall (fnptr (cc/NativeCc/C) [u64] u64))] (-> void)
+  (let [start (cycles)
+        status (call-ptr stall 10000)
+        elapsed (- (cycles) start)]
+    (when (and (= status 0) (>= elapsed 10000) (<= elapsed 200000000))
+      (store! (tsc-frequency) (* elapsed 100)))))
+
+(defn ready? [] (-> bool)
+  (or (!= (load (pm-port)) 0) (!= (load (tsc-frequency)) 0)))
+
+(defn initialize! [] (-> bool)
+  (let [port (acpi/timer-port)]
+    (when (!= port 0)
+      (let [initial (& (pci/in32 port) 0xffffff)]
+        (for i (range 0 1024)
+          (let [current (& (pci/in32 port) 0xffffff)]
+            (when (and (!= current initial) (!= current 0xffffff))
+              (store! (pm-port) port)
+              (break))))))
+    (ready?)))
+
+(defstruct Monotonic [(last u64) (ticks u64) (initialized bool)])
+
+(defn pm-ticks! [] (-> u64)
+  (let [state (primitive/alloc-static Monotonic)
+        raw (& (cast u64 (pci/in32 (load (pm-port)))) 0xffffff)]
+    ; Waiting code polls frequently enough to observe each 24-bit wrap.
+    ; Idle wraps before a new deadline do not affect its relative duration.
+    (when (.initialized state)
+      (set! (.ticks state) (+ (.ticks state) (& (- raw (.last state)) 0xffffff))))
+    (set! (.last state) raw)
+    (set! (.initialized state) true)
+    (.ticks state)))
+
+(defn monotonic-ticks! [] (-> u64)
+  (if (= (load (pm-port)) 0) (cycles) (pm-ticks!)))
+
+(defn frequency [] (-> u64)
+  (if (= (load (pm-port)) 0) (load (tsc-frequency)) 3579545))
+
+(defn deadline [(milliseconds u64)] (-> u64)
+  (+ (monotonic-ticks!) (/ (* milliseconds (frequency)) 1000)))
+
+(defn deadline-us [(microseconds u32)] (-> u64)
+  (+ (monotonic-ticks!)
+     (/ (+ (* (cast u64 microseconds) (frequency)) 999999) 1000000)))
+
+(defn expired? [(until u64)] (-> bool)
+  (>= (monotonic-ticks!) until))
+
+(defn delay-us! [(microseconds u32)] (-> void)
+  (when (and (> microseconds 0) (ready?))
+    (let [end (deadline-us microseconds)]
+      (while (not (expired? end)) (do)))))
+
+(defn nonce [] (-> u32)
+  (cast u32 (cycles)))
+
+(defn timer-port [] (-> u16)
+  (load (pm-port)))

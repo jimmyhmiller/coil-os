@@ -1,0 +1,93 @@
+(module paging)
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+
+(export identity-mapped? writable-identity? executable? identity-cache-index mapped? cr3 cr4 invalidate! flush! set-root! pat FRAME-MASK)
+
+(const FRAME-MASK (: 0x000ffffffffff000 u64))
+
+(defn cr3 [] (-> u64)
+  (primitive/machine-code (X86_64) 0x0f 0x20 0xd8))
+
+(defn cr4 [] (-> u64)
+  (primitive/machine-code (X86_64) 0x0f 0x20 0xe0))
+
+(defn canonical? [(address u64) (top-bit u64)] (-> bool)
+  (let [extension (>> address top-bit)
+        all (- (<< (: 1 u64) (- 64 top-bit)) 1)]
+    (or (= extension 0) (= extension all))))
+
+; Inspect the identity-accessible page tables inherited from x86-64 UEFI.
+; This performs no writes and does not change page cache attributes.
+(defn cache-slot [(address u64) (write bool) (identity bool) (execute bool)] (-> u64)
+  (block :result
+    (let [five-level (!= (& (cr4) 0x1000) 0)
+          (mut shift) (if five-level (: 48 u64) (: 39 u64))
+          (mut table) (& (cr3) FRAME-MASK)]
+      (when (not (canonical? address (if five-level 56 47)))
+        (return-from :result 8))
+      (while (>= shift 12)
+        (let [slot (cast i64 (& (>> address shift) 0x1ff))
+              entry
+                (primitive/volatile-load u64
+                                         (index (cast (ptr u64) table) slot))]
+          (when (or (= (& entry 1) 0) (and write (= (& entry 2) 0))
+                    (and execute (!= (& entry 0x8000000000000000) 0)))
+            (return-from :result 8))
+          (when (or (= shift 12)
+                    (and (or (= shift 21) (= shift 30)) (!= (& entry 0x80) 0)))
+            (let [within (- (<< (: 1 u64) shift) 1)
+                  frame (& (& entry FRAME-MASK) (^ within 0xffffffffffffffff))]
+              (return-from :result
+                (if (or (not identity) (= (+ frame (& address within)) address))
+                    (| (& (>> entry 3) 3)
+                       (if (= shift 12) (& (>> entry 5) 4) (& (>> entry 10) 4)))
+                    8))))
+          (set! table (& entry FRAME-MASK))
+          (set! shift (- shift 9)))))
+    8))
+
+(defn identity-mapped? [(address u64)] (-> bool)
+  (!= (cache-slot address false true false) 8))
+
+(defn writable-identity? [(address u64)] (-> bool)
+  (!= (identity-cache-index address) 8))
+
+(defn identity-cache-index [(address u64)] (-> u64)
+  (cache-slot address true true false))
+
+(defn mapped? [(address u64)] (-> bool)
+  (!= (cache-slot address false false false) 8))
+
+(defn executable? [(address u64)] (-> bool)
+  (!= (cache-slot address false false true) 8))
+
+(defcc write-cr3 :params [rdx] :clobber [] :lower (cc/Lowering/Shim))
+
+(defn set-root! :cc write-cr3 :inline (Always) [(value u64)] (-> void)
+  (primitive/machine-code (X86_64) 0x0f 0x22 0xda))
+
+(defn invalidate! :cc write-cr3 :inline (Always) [(address u64)] (-> void)
+  (primitive/machine-code (X86_64) 0x0f 0x01 0x3a))
+
+(defn flush! [] (-> void)
+  ; Reload CR3 and invalidate the current CPU's non-global translations.
+  (primitive/machine-code (X86_64) 0x0f 0x20 0xd8 0x0f 0x22 0xd8))
+
+(defn pat [] (-> u64)
+  ; IA32_PAT is MSR 0x277.
+  (primitive/machine-code (X86_64)
+                          0xb9
+                          0x77
+                          0x02
+                          0x00
+                          0x00
+                          0x0f
+                          0x32
+                          0x48
+                          0xc1
+                          0xe2
+                          0x20
+                          0x48
+                          0x09
+                          0xd0))

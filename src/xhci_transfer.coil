@@ -1,0 +1,285 @@
+(module xhci-transfer)
+(import "coil.primitive" :as primitive)
+(import "clock" :as clock)
+
+(export TRB-COUNT
+        COMMAND-RING-USABLE
+        Rings
+        ControlRing
+        TransferEndpoint
+        TransferCompletion
+        read32
+        write32!
+        write64!
+        write-register64!
+        wait-bits!
+        byte-at
+        trb!
+        command!
+        check-command-ring!
+        control-transfer!
+        transfer-data!
+        transfer-data-until!
+        submit-data!
+        submit-tracked-data!
+        discard-tracked!
+        completion-until!
+        poll-completion!
+        poll-completion-pair!
+        data-length)
+
+(const TRB-COUNT 256)
+
+(const COMMAND-RING-USABLE (: 255 u64))
+
+(defn read32 [(address u64)] (-> u32)
+  (primitive/volatile-load u32 (cast (ptr u32) address)))
+
+(defn write32! [(address u64) (value u32)] (-> void)
+  (primitive/volatile-store! (cast (ptr u32) address) value))
+
+(defn write64! [(address u64) (value u64)] (-> void)
+  (primitive/volatile-store! (cast (ptr u64) address) value))
+
+; xHCI address registers latch the low dword before the high dword.
+(defn write-register64! [(address u64) (value u64)] (-> void)
+  (write32! address (cast u32 value))
+  (write32! (+ address 4) (cast u32 (>> value 32))))
+
+(defn wait-until! [(register u64) (mask u32) (expected u32) (end u64)] (-> bool)
+  (while (and (!= (& (read32 register) mask) expected)
+              (not (clock/expired? end)))
+    (do))
+  (= (& (read32 register) mask) expected))
+
+(defn wait-bits! [(register u64) (mask u32) (expected u32) (ms u64)] (-> bool)
+  (wait-until! register mask expected (clock/deadline ms)))
+
+(const TRACKED-TRANSFERS 4)
+
+(defstruct TransferCompletion [(source u64) (result u32) (residual u32)])
+
+(defstruct Rings
+  [(doorbell u64)
+   (interrupter u64)
+   (command u64)
+   (event u64)
+   (next-command u64)
+   (next-event u64)
+   (command-cycle u32)
+   (event-cycle u32)
+   (last-residual u32)
+   (tracked (array TransferCompletion 4))])
+
+(defn trb! [(at u64) (parameter u64) (status u32) (control u32)] (-> void)
+  (write64! at parameter)
+  (write32! (+ at 8) status)
+  (write32! (+ at 12) control))
+
+(defn tracked-entry [(rings (ptr Rings)) (index-number i64)]
+  (-> (ptr TransferCompletion))
+  (index (cast (ptr TransferCompletion) (field rings tracked)) index-number))
+
+(defn completion-source [(kind u32) (expected u32) (pointer u64)
+                         (first u64) (second u64)] (-> u32)
+  (cond (or (!= kind expected) (= pointer 0)) 0
+        (= pointer first) 1
+        (= pointer second) 2
+        :else 0))
+
+(defn discard-tracked! [(rings (ptr Rings)) (source u64)] (-> void)
+  (when (!= source 0)
+    (for i (range 0 TRACKED-TRANSFERS)
+      (let [entry (tracked-entry rings i)]
+        (when (= (.source entry) source)
+          (set! (.source entry) 0))))))
+
+(defn defer-transfer! [(rings (ptr Rings)) (source u64) (result u32)
+                       (residual u32)] (-> void)
+  (for i (range 0 TRACKED-TRANSFERS)
+    (let [entry (tracked-entry rings i)]
+      (when (= (.source entry) source)
+        (set! (.result entry) result)
+        (set! (.residual entry) residual)))))
+
+; Preserve completions for registered asynchronous transfers across
+; synchronous controller commands and polling of another endpoint.
+(defn poll-completion-pair! [(rings (ptr Rings))
+                             (wanted u32)
+                             (source u64)
+                             (other u64)] (-> u32)
+  (block :done
+    (when (= wanted 32)
+      (for i (range 0 TRACKED-TRANSFERS)
+        (let [entry (tracked-entry rings i)
+              match (completion-source 32 wanted (.source entry) source other)]
+          (when (and (!= match 0) (!= (.result entry) 0))
+            (let [result (.result entry)]
+              (set! (.last-residual rings) (.residual entry))
+              (set! (.source entry) 0)
+              (return-from :done (| result (if (= match 2) 0x10000 0))))))))
+    (for i (range 0 TRB-COUNT)
+      (let [entry (+ (.event rings) (* (.next-event rings) 16))
+            control (read32 (+ entry 12))]
+        (when (!= (& control 1) (.event-cycle rings)) (return-from :done 0))
+        (let [status (read32 (+ entry 8))
+              residual (& status 0xffffff)
+              result (| (<< (>> status 24) 8) (>> control 24))
+              pointer
+                (| (cast u64 (read32 entry))
+                   (<< (cast u64 (read32 (+ entry 4))) 32))
+              kind (& (>> control 10) 0x3f)
+              match (completion-source kind wanted pointer source other)]
+          (set! (.next-event rings) (+ (.next-event rings) 1))
+          (when (= (.next-event rings) TRB-COUNT)
+            (set! (.next-event rings) 0)
+            (set! (.event-cycle rings) (^ (.event-cycle rings) 1)))
+          (write-register64! (+ (.interrupter rings) 0x18)
+                    (| (+ (.event rings) (* (.next-event rings) 16)) 8))
+          (when (!= match 0)
+            (when (= kind 32) (discard-tracked! rings pointer))
+            (set! (.last-residual rings) residual)
+            (return-from :done (| result (if (= match 2) 0x10000 0))))
+          (when (and (= kind 32) (!= pointer 0))
+            (defer-transfer! rings pointer result residual)))))
+    0))
+
+(defn poll-completion! [(rings (ptr Rings)) (wanted u32) (source u64)] (-> u32)
+  (poll-completion-pair! rings wanted source 0))
+
+(defn completion-until! [(rings (ptr Rings)) (wanted u32) (source u64) (end u64)] (-> u32)
+  (block :done
+    (while (not (clock/expired? end))
+      (let [result (poll-completion! rings wanted source)]
+        (when (!= result 0) (return-from :done result))))
+    0))
+
+(defn completion! [(rings (ptr Rings)) (wanted u32) (source u64)] (-> u32)
+  (completion-until! rings wanted source (clock/deadline 500)))
+
+(defn command! [(rings (ptr Rings)) (parameter u64) (control u32)] (-> u32)
+  (let [entry (+ (.command rings) (* (.next-command rings) 16))
+        cycle (.command-cycle rings)]
+    (set! (.next-command rings) (+ (.next-command rings) 1))
+    (when (= (.next-command rings) COMMAND-RING-USABLE)
+      ; Publish the Link before the final command that can reach it.
+      (trb! (+ entry 16) (.command rings) 0 (| 0x1802 cycle))
+      (set! (.next-command rings) 0)
+      (set! (.command-cycle rings) (^ cycle 1)))
+    (trb! entry parameter 0 (| control cycle))
+    (write32! (.doorbell rings) 0)
+    (completion! rings 33 entry)))
+
+(defn check-command-ring! [(rings (ptr Rings)) (count i64)] (-> bool)
+  (block :result
+    (for i (range 0 count)
+      (when (!= (>> (command! rings 0 0x5c00) 8) 1)
+        (return-from :result false)))
+    true))
+
+(defstruct ControlRing [(base u64) (next u64) (cycle u32)])
+
+(defstruct RingEntry [(address u64) (cycle u32)])
+
+(defn reserve-control! [(ring (ptr ControlRing)) (inside-transfer bool)]
+  (-> RingEntry)
+  (let [address (+ (.base ring) (* (.next ring) 16))
+        cycle (.cycle ring)]
+    (set! (.next ring) (+ (.next ring) 1))
+    (when (= (.next ring) COMMAND-RING-USABLE)
+      (trb! (+ address 16)
+            (.base ring)
+            0
+            (| (if inside-transfer (: 0x1812 u32) (: 0x1802 u32)) cycle))
+      (set! (.next ring) 0)
+      (set! (.cycle ring) (^ cycle 1)))
+    (RingEntry :address address :cycle cycle)))
+
+(defn control-transfer! [(rings (ptr Rings))
+                         (slot u32)
+                         (control (ptr ControlRing))
+                         (setup u64)
+                         (bytes u64)] (-> bool)
+  (let [input (!= (& setup 0x80) 0)
+        length (cast u32 (>> setup 48))
+        first (reserve-control! control true)
+        data (if (= length 0) first (reserve-control! control true))
+        status (reserve-control! control false)
+        status-flags
+          (if (and (!= length 0) input) (: 0x1020 u32) (: 0x11020 u32))
+        setup-flags
+          (cond (= length 0) (: 0x0840 u32)
+                input 0x30840
+                :else 0x20840)]
+    ; Publish Setup last so the controller sees the entire transfer at once.
+    (trb! (.address status) 0 0 (| status-flags (.cycle status)))
+    (when (!= length 0)
+      (trb! (.address data)
+            bytes
+            length
+            (| (if input (: 0x10c00 u32) (: 0x0c00 u32)) (.cycle data))))
+    (trb! (.address first) setup 8 (| setup-flags (.cycle first)))
+    (write32! (+ (.doorbell rings) (* (cast u64 slot) 4)) 1)
+    (= (>> (completion! rings 32 (.address status)) 8) 1)))
+
+(defn byte-at [(base u64) (offset u64)] (-> u32)
+  (cast u32 (primitive/volatile-load u8 (cast (ptr u8) (+ base offset)))))
+
+(defstruct TransferEndpoint
+  [(ring u64) (dci u32) (size u32) (next u64) (cycle u32)])
+
+(defn submit-data! [(rings (ptr Rings))
+                    (slot u32)
+                    (endpoint (ptr TransferEndpoint))
+                    (bytes u64)
+                    (length u32)
+                    (input bool)] (-> u64)
+  (let [entry (+ (.ring endpoint) (* (.next endpoint) 16))
+        cycle (.cycle endpoint)]
+    (set! (.next endpoint) (+ (.next endpoint) 1))
+    (when (= (.next endpoint) COMMAND-RING-USABLE)
+      (trb! (+ entry 16) (.ring endpoint) 0 (| 0x1802 cycle))
+      (set! (.next endpoint) 0)
+      (set! (.cycle endpoint) (^ cycle 1)))
+    ; IOC and ISP cover both full-length and short interrupt packets.
+    (trb! entry bytes length (| (if input (: 0x424 u32) (: 0x420 u32)) cycle))
+    (write32! (+ (.doorbell rings) (* (cast u64 slot) 4)) (.dci endpoint))
+    entry))
+
+(defn submit-tracked-data! [(rings (ptr Rings))
+                            (slot u32)
+                            (endpoint (ptr TransferEndpoint))
+                            (bytes u64)
+                            (length u32)] (-> u64)
+  (block :result
+    (for i (range 0 TRACKED-TRANSFERS)
+      (let [entry (tracked-entry rings i)]
+        (when (= (.source entry) 0)
+          (set! (.result entry) 0)
+          (let [source (submit-data! rings slot endpoint bytes length true)]
+            (set! (.source entry) source)
+            (return-from :result source)))))
+    0))
+
+(defn data-length [(rings (ptr Rings)) (completion u32) (length u32)] (-> u32)
+  (let [code (>> completion 8)]
+    (if (and (or (= code 1) (= code 13)) (<= (.last-residual rings) length))
+        (- length (.last-residual rings))
+        0)))
+
+(defn transfer-data! [(rings (ptr Rings))
+                      (slot u32)
+                      (endpoint (ptr TransferEndpoint))
+                      (bytes u64)
+                      (length u32)
+                      (input bool)] (-> u32)
+  (let [entry (submit-data! rings slot endpoint bytes length input)]
+    (data-length rings (completion! rings 32 entry) length)))
+
+(defn transfer-data-until! [(rings (ptr Rings)) (slot u32)
+                             (endpoint (ptr TransferEndpoint)) (bytes u64)
+                             (length u32) (end u64)] (-> u32)
+  (if (clock/expired? end)
+      0
+      (let [entry (submit-data! rings slot endpoint bytes length true)]
+        (data-length rings (completion-until! rings 32 entry end) length))))

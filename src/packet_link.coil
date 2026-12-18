@@ -1,0 +1,25 @@
+(module packet-link)
+(import "coil.cc" :as cc)
+
+(export Link transmit! receive! release! mac)
+
+; A received frame is borrowed until release!. One consumer per link.
+; transmit copies the frame or transfers it to hardware before returning.
+(defstruct Link
+  [(context (ptr u8))
+   (tx (fnptr (cc/NativeCc/C) [(ptr u8) (ptr u8) i64] bool))
+   (rx (fnptr (cc/NativeCc/C) [(ptr u8) (ptr i64)] (ptr u8)))
+   (release (fnptr (cc/NativeCc/C) [(ptr u8)] void))
+   (mac-byte (fnptr (cc/NativeCc/C) [(ptr u8) i64] u8))])
+
+(defn transmit! [(link (ptr Link)) (frame (ptr u8)) (length i64)] (-> bool)
+  (call-ptr (.tx link) (.context link) frame length))
+
+(defn receive! [(link (ptr Link)) (length (ptr i64))] (-> (ptr u8))
+  (call-ptr (.rx link) (.context link) length))
+
+(defn release! [(link (ptr Link))] (-> void)
+  (call-ptr (.release link) (.context link)))
+
+(defn mac [(link (ptr Link)) (index i64)] (-> u8)
+  (call-ptr (.mac-byte link) (.context link) index))

@@ -1,0 +1,197 @@
+(module bluetooth-debug)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as primitive)
+(import "bluetooth-le" :as le)
+
+(export note! record! history revision set-display! refresh-display! snapshot characteristic-value service-uuid uuid att-error! server-reply! verify!)
+
+; The diagnostic characteristic accepts ATT reads and writes.
+; GATT transmits a 128-bit UUID in little-endian byte order.
+(defn service-uuid [] (-> (slice u8))
+  (slice::new (cast (ptr u8) (primitive/alloc-static (array u8 16)
+    [3 101 42 108 154 184 123 183 105 69 58 45 14 125 211 83])) 16))
+
+(defn uuid [] (-> (slice u8))
+  (slice::new (cast (ptr u8) (primitive/alloc-static (array u8 16)
+    [4 101 42 108 154 184 123 183 105 69 58 45 14 125 211 83])) 16))
+
+(defstruct Log [(bytes (array u8 512)) (length i64)])
+
+(defstruct History [(bytes (array u8 4096)) (length i64) (revision u64)])
+
+(defn log [] (-> (ptr Log))
+  (primitive/alloc-static Log))
+
+(defn screen-log [] (-> (ptr History))
+  (primitive/alloc-static History))
+
+(defn display-callback [] (-> (ptr (Option (fnptr (cc/NativeCc/C) [] void))))
+  (primitive/alloc-static (Option (fnptr (cc/NativeCc/C) [] void))))
+
+(defn set-display! [(refresh (fnptr (cc/NativeCc/C) [] void))] (-> void)
+  (store! (display-callback) (Some refresh)))
+
+(defn refresh-display! [] (-> void)
+  (match (load (display-callback))
+    (Some [refresh] (call-ptr refresh))
+    (None [] (do))))
+
+(defn append-line! [(out (ptr u8)) (start i64) (message (slice u8))] (-> i64)
+  (let [length (len message)]
+    (for i (range 0 length)
+      (store! (index out (+ start i)) (get message i)))
+    (store! (index out (+ start length)) (: 10 u8))
+    (+ start length 1)))
+
+(defn record! [(message (slice u8))] (-> void)
+  (when (and (> (len message) 0) (< (len message) 4096))
+    (let [state (screen-log)
+          out (cast (ptr u8) (field state bytes))
+          (mut first) 0]
+      (when (> (+ (.length state) (len message) 1) 4096)
+        (set! first (- (+ (.length state) (len message) 1) 4096))
+        (while (and (< first (.length state)) (!= (load (index out (- first 1))) 10))
+          (set! first (+ first 1)))
+        (set! (.length state) (- (.length state) first))
+        (for i (range 0 (.length state))
+          (store! (index out i) (load (index out (+ first i))))))
+      (set! (.length state) (append-line! out (.length state) message))
+      (set! (.revision state) (+ (.revision state) 1)))))
+
+(defn history [] (-> (slice u8))
+  (let [state (screen-log)]
+    (slice::new (cast (ptr u8) (field state bytes)) (.length state))))
+
+(defn revision [] (-> u64)
+  (.revision (screen-log)))
+
+(defn note! [(message (slice u8))] (-> void)
+  (record! message)
+  (let [state (log)
+        out (cast (ptr u8) (field state bytes))
+        length (len message)]
+    (when (and (> length 0) (< length 512))
+      (when (> (+ (.length state) length 1) 512)
+        (set! (.length state) 0))
+      (set! (.length state) (append-line! out (.length state) message)))))
+
+(defn snapshot [] (-> (slice u8))
+  (let [state (log)]
+    (slice::new (cast (ptr u8) (field state bytes)) (.length state))))
+
+; ATT Read By Type response for characteristic declarations (0x2803).
+; Return the matching value handle, or the next declaration search start
+; with bit 16 set. Zero denotes malformed data or end of discovery.
+(defn characteristic-value [(pdu (slice u8)) (start u32)] (-> u32)
+  (block :result
+    (when (or (< (len pdu) 2) (!= (get pdu 0) 9))
+      (return-from :result 0))
+    (let [stride (cast i64 (get pdu 1))
+          (mut previous) (- start 1)]
+      (when (or (and (!= stride 7) (!= stride 21)) (= (len pdu) 2)
+                (!= (% (- (len pdu) 2) stride) 0))
+        (return-from :result 0))
+      (for i (range 0 (/ (- (len pdu) 2) stride))
+        (let [position (+ 2 (* stride i))
+              declaration (le/word pdu position)
+              properties (get pdu (+ position 2))
+              value (le/word pdu (+ position 3))]
+          (when (or (<= declaration previous) (<= value declaration))
+            (return-from :result 0))
+          (when (and (= stride 21) (!= (& properties 8) 0)
+                     (= (slice::new (index (slice::data pdu) (+ position 5)) 16) (uuid)))
+            (return-from :result value))
+          (set! previous declaration)))
+      (if (= previous 65535) 0 (| 0x10000 (+ previous 1))))))
+
+(defn verify! [] (-> bool)
+  (let [(mut response) (zeroed (array u8 23))
+        bytes (cast (ptr u8) (mut response))]
+    (store! bytes (: 9 u8))
+    (store! (index bytes 1) (: 21 u8))
+    (store! (index bytes 2) (: 4 u8))
+    (store! (index bytes 4) (: 8 u8))
+    (store! (index bytes 5) (: 5 u8))
+    (for i (range 0 16)
+      (store! (index bytes (+ 7 i)) (get (uuid) i)))
+    (and (le/advertised-service?
+           (: [17 7 3 101 42 108 154 184 123 183 105 69 58 45 14 125 211 83] (slice u8))
+           (service-uuid))
+         (not (le/advertised-service?
+                (: [17 7 4 101 42 108 154 184 123 183 105 69 58 45 14 125 211 83] (slice u8))
+                (service-uuid)))
+         (= (characteristic-value (slice::new bytes 23) 1) 5)
+         (= (characteristic-value (slice::new bytes 22) 1) 0)
+         (= (characteristic-value (slice::new bytes 23) 5) 0)
+         (= (server-reply! bytes (: [16 1 0 255 255 0 40] (slice u8)) "") 22)
+         (= (get (slice::new bytes 22) 0) 17)
+         (= (server-reply! bytes (: [8 1 0 3 0 3 40] (slice u8)) "") 23)
+         (= (get (slice::new bytes 23) 0) 9)
+         (= (server-reply! bytes (: [12 3 0 2 0] (slice u8)) "abcd") 3)
+         (= (slice::new bytes 3) (: [13 99 100] (slice u8))))))
+
+; The three-attribute GATT table exposes the diagnostic snapshot.
+; Handles 1, 2, and 3 are service, characteristic declaration, and value.
+(defn put-word! [(out (ptr u8)) (at i64) (value u32)] (-> void)
+  (store! (index out at) (cast u8 value))
+  (store! (index out (+ at 1)) (cast u8 (>> value 8))))
+
+(defn put-uuid! [(out (ptr u8)) (at i64) (value (slice u8))] (-> void)
+  (for i (range 0 16) (store! (index out (+ at i)) (get value i))))
+
+(defn att-error! [(out (ptr u8)) (opcode u8) (handle u32) (status u8)] (-> u32)
+  (store! out (: 1 u8))
+  (store! (index out 1) opcode)
+  (put-word! out 2 handle)
+  (store! (index out 4) status)
+  5)
+
+(defn server-reply! [(out (ptr u8)) (request (slice u8)) (data (slice u8))] (-> u32)
+  (block :result
+    (when (= (len request) 0) (return-from :result 0))
+    (let [opcode (get request 0)
+          handle (if (>= (len request) 3) (le/word request 1) (: 0 u32))]
+      (cond
+        (and (= opcode 2) (= (len request) 3))
+          (do (store! out (: 3 u8)) (put-word! out 1 23) 3)
+        (and (or (= opcode 0x10) (= opcode 8)) (= (len request) 7))
+          (let [last (le/word request 3)
+                kind (le/word request 5)]
+            (cond
+              (and (= opcode 0x10) (= kind 0x2800) (= handle 1) (>= last 1))
+                (do (store! out (: 0x11 u8))
+                    (store! (index out 1) (: 20 u8))
+                    (put-word! out 2 1)
+                    (put-word! out 4 3)
+                    (put-uuid! out 6 (service-uuid))
+                    22)
+              (and (= opcode 8) (= kind 0x2803) (> handle 0) (<= handle 2) (>= last 2))
+                (do (store! out (: 9 u8))
+                    (store! (index out 1) (: 21 u8))
+                    (put-word! out 2 2)
+                    (store! (index out 4) (: 10 u8))
+                    (put-word! out 5 3)
+                    (put-uuid! out 7 (uuid))
+                    23)
+              :else (att-error! out opcode handle 0x0a)))
+        (and (= opcode 6) (= (len request) 23))
+          (if (and (= handle 1) (>= (le/word request 3) 1)
+                   (= (le/word request 5) 0x2800)
+                   (= (slice::new (index (slice::data request) 7) 16) (service-uuid)))
+              (do (store! out (: 7 u8)) (put-word! out 1 1) (put-word! out 3 3) 5)
+              (att-error! out opcode handle 0x0a))
+        (or (and (= opcode 0x0a) (= (len request) 3))
+            (and (= opcode 0x0c) (= (len request) 5)))
+          (let [offset (if (= opcode 0x0c) (cast i64 (le/word request 3)) 0)]
+            (cond (!= handle 3) (att-error! out opcode handle 0x01)
+                  (> offset (len data)) (att-error! out opcode handle 0x07)
+                  :else
+                    (let [remaining (- (len data) offset)
+                          length (if (> remaining 22) 22 remaining)]
+                      (store! out (+ opcode 1))
+                      (for i (range 0 length)
+                        (store! (index out (+ i 1)) (get data (+ offset i))))
+                      (cast u32 (+ length 1)))))
+        (and (= opcode 4) (= (len request) 5)) (att-error! out opcode handle 0x0a)
+        (or (= opcode 0x52) (= opcode 0x1e)) 0
+        :else (att-error! out opcode handle 0x06)))))

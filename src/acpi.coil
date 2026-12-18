@@ -1,0 +1,166 @@
+(module acpi)
+(import "coil.primitive" :as primitive)
+
+(export discover! timer-port has-8042? ecam-address vfct vbios-image)
+
+; ACPI tables are packed. Assemble little-endian values without alignment assumptions.
+(defn byte [(address u64) (offset i64)] (-> u8)
+  (load (index (cast (ptr u8) address) offset)))
+
+(defn le [(address u64) (offset i64) (size i64)] (-> u64)
+  (let [(mut value) (: 0 u64)]
+    (for i (range 0 size)
+      (set! value
+            (| value
+               (<< (cast u64 (byte address (+ offset i))) (cast u64 (* i 8))))))
+    value))
+
+(defn checksum-ok? [(address u64) (length i64)] (-> bool)
+  (let [(mut check) (: 0 u8)]
+    (for i (range 0 length)
+      (set! check (+ check (byte address i))))
+    (= check 0)))
+
+(defn sdt-length [(table u64)] (-> i64)
+  (if (= table 0)
+      0
+      (let [length (cast i64 (le table 4 4))]
+        (if (and (>= length 36) (<= length 1048576) (checksum-ok? table length))
+            length
+            0))))
+
+(defstruct Tables [(fadt u64) (mcfg u64) (vfct u64)])
+
+(defn tables [] (-> (ptr Tables))
+  (primitive/alloc-static Tables))
+
+(defn discover! [(rsdp u64)] (-> bool)
+  (block :result
+    (when (or (= rsdp 0)
+              (!= (le rsdp 0 8) 0x2052545020445352)
+              (not (checksum-ok? rsdp 20))
+              (< (byte rsdp 15) 2))
+      (return-from :result false))
+    (let [rsdp-length (cast i64 (le rsdp 20 4))]
+      (when (or (< rsdp-length 36)
+                (> rsdp-length 4096)
+                (not (checksum-ok? rsdp rsdp-length)))
+        (return-from :result false)))
+    (let [root (le rsdp 24 8)
+          length (sdt-length root)
+          found (tables)]
+      (when (or (= length 0)
+                (!= (le root 0 4) 0x54445358)
+                (!= (% (- length 36) 8) 0))
+        (return-from :result false))
+      (for i (range 0 (/ (- length 36) 8))
+        (let [table (le root (+ 36 (* i 8)) 8)]
+          (when (!= table 0)
+            (let [signature (le table 0 4)]
+              (cond (and (= signature 0x50434146) (>= (sdt-length table) 116))
+                      (set! (.fadt found) table)
+                    (and (= signature 0x4746434d) (>= (sdt-length table) 60))
+                      (set! (.mcfg found) table)
+                    (and (= signature 0x54434656) (>= (sdt-length table) 76))
+                      (set! (.vfct found) table))))))
+      true)))
+
+(defn timer-port [] (-> u16)
+  (block
+    :result
+      (let [fadt (.fadt (tables))]
+        (when (or (= fadt 0) (!= (& (le fadt 112 4) 0x100000) 0))
+          (return-from :result 0))
+        (when (>= (le fadt 4 4) 220)
+          (let [address (le fadt 212 8)]
+            (when (!= address 0)
+              (return-from
+                :result
+                  (if (and (= (byte fadt 208) 1)
+                           (<= address 0xfffc)
+                           (= (byte fadt 210) 0)
+                           (>= (byte fadt 209) 24))
+                      (cast u16 address)
+                      0)))))
+        (let [port (le fadt 76 4)]
+          (if (and (<= port 0xfffc) (= (byte fadt 91) 4))
+              (cast u16 port)
+              0)))))
+
+(defn has-8042? [] (-> bool)
+  (let [fadt (.fadt (tables))]
+    (and (!= fadt 0) (!= (& (le fadt 109 2) 2) 0))))
+
+(defn ecam-address [(bus u32) (slot u32) (function u32) (offset u32)] (-> u64)
+  (block :result
+    (let [mcfg (.mcfg (tables))]
+      (when (= mcfg 0) (return-from :result 0))
+      (let [length (cast i64 (le mcfg 4 4))]
+        (when (!= (% (- length 44) 16) 0) (return-from :result 0))
+        (for entry (range 0 (/ (- length 44) 16))
+          (let [at (+ 44 (* entry 16))
+                base (le mcfg at 8)
+                first (cast u32 (byte mcfg (+ at 10)))
+                last (cast u32 (byte mcfg (+ at 11)))]
+            (when (and (= (le mcfg (+ at 8) 2) 0)
+                       (>= bus first)
+                       (<= bus last)
+                       (!= base 0)
+                       (= (& base 0xfffff) 0)
+                       (<= base 0x00007fffefffffff))
+              (return-from
+                :result
+                  (+ base
+                     (cast u64
+                           (| (<< bus 20)
+                              (| (<< slot 15) (| (<< function 12) offset)))))))))))
+    0))
+
+(defn vfct [] (-> (slice u8))
+  (let [table (.vfct (tables))]
+    (if (= table 0)
+        (zeroed (slice u8))
+        (slice::new (cast (ptr u8) table) (cast i64 (le table 4 4))))))
+
+(defn atom-image? [(address u64) (length i64)] (-> bool)
+  (and (>= length 74)
+       (= (le address 0 2) 0xaa55)
+       (let [header (cast i64 (le address 72 2))]
+         (and (>= header 74)
+              (<= (+ header 8) length)
+              (let [signature (le address (+ header 4) 4)]
+                (or (= signature 0x4d4f5441) (= signature 0x41544f4d)))))))
+
+(defn vbios-image [(bytes (slice u8))
+                   (bus u32)
+                   (slot u32)
+                   (function u32)
+                   (id u32)]
+  (-> (slice u8))
+  (block :result
+    (let [length (len bytes)
+          table (cast u64 (slice::data bytes))]
+      (when (or (< length 76)
+                (!= (le table 0 4) 0x54434656)
+                (!= (le table 4 4) (cast u64 length))
+                (not (checksum-ok? table length)))
+        (return-from :result (zeroed (slice u8))))
+      (let [(mut offset) (cast i64 (le table 52 4))
+            library (cast i64 (le table 56 4))]
+        (when (< offset 76) (return-from :result (zeroed (slice u8))))
+        (let [end
+                (if (and (> library offset) (< library length)) library length)]
+          (while (<= (+ offset 28) end)
+            (let [size (cast i64 (le table (+ offset 24) 4))
+                  data (+ offset 28)]
+              (when (> size (- end data))
+                (return-from :result (zeroed (slice u8))))
+              (let [image (+ table (cast u64 data))]
+                (when (and (= (le table offset 4) (cast u64 bus))
+                           (= (le table (+ offset 4) 4) (cast u64 slot))
+                           (= (le table (+ offset 8) 4) (cast u64 function))
+                           (= (le table (+ offset 12) 4) (cast u64 id))
+                           (atom-image? image size))
+                  (return-from :result (slice::new (cast (ptr u8) image) size))))
+              (set! offset (+ data size)))))))
+    (zeroed (slice u8))))

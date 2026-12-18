@@ -1,0 +1,76 @@
+(module amd-gart)
+(import "coil.primitive" :as primitive)
+
+(export Placement high-aperture map-system-pages! map-system-run! verify!)
+
+(defstruct Placement [(start u64) (end u64) (table-bytes u64)])
+
+; GMC 11 uses a 48-bit memory controller and places GART above the
+; framebuffer, with a 4 GiB aligned base below the canonical address hole.
+(defn high-aperture [(fb-start u64) (fb-size u64) (bytes u64)] (-> (Option Placement))
+  (let [limit (: 0x800000000000 u64)]
+    (if (or (= bytes 0) (!= (& bytes 4095) 0) (>= bytes limit)
+            (>= fb-start limit) (= fb-size 0) (> fb-size (- limit fb-start)))
+        (None)
+        (let [start (& (- limit bytes) 0xffffffff00000000)]
+          (if (< start (+ fb-start fb-size))
+              (None)
+              (Some (Placement :start start :end (- (+ start bytes) 1)
+                               :table-bytes (* (/ bytes 4096) 8))))))))
+
+; GFX11 cached CPU backing, uncached GPU memory type. The source addresses
+; are DMA addresses supplied by the caller under GMC11's 44-bit DMA mask.
+; Validate the whole range before writing to the caller's page table.
+(defn map-system-pages! [(table (ptr u64)) (entries i64) (first i64)
+                         (addresses (slice u64)) (writable bool)] (-> bool)
+  (block :result
+    (when (or (< entries 0) (< first 0) (> first entries)
+              (= (len addresses) 0) (> (len addresses) (- entries first)))
+      (return-from :result false))
+    (for address addresses
+      (when (or (!= (& address 4095) 0) (>= address 0x100000000000))
+        (return-from :result false)))
+    ; MTYPE_UC, readable, executable, snooped, system, valid, and optional write.
+    (let [flags (if writable (: 0x3000000000077 u64) (: 0x3000000000037 u64))]
+      (for i (range 0 (len addresses))
+        (primitive/volatile-store! (index table (+ first i)) (| (get addresses i) flags))))
+    true))
+
+(defn map-system-run! [(table (ptr u64)) (entries u64)
+                       (physical u64) (pages u64)] (-> bool)
+  (let [limit (: 0x100000000000 u64)]
+    (if (or (= pages 0) (> pages entries) (= physical 0)
+            (!= (& physical 4095) 0) (>= physical limit)
+            (> pages (/ (- limit physical) 4096)))
+        false
+        (do
+          (for page (range 0 (cast i64 pages))
+            (primitive/volatile-store! (index table page)
+              (| (+ physical (* (cast u64 page) 4096)) 0x3000000000077)))
+          true))))
+
+(defn verify! [] (-> bool)
+  (let [(mut memory) (zeroed (array u64 4))
+        entries (cast (ptr u64) (mut memory))]
+    (and (match (high-aperture 0x80000000 0x40000000 0x20000000)
+           (None [] false)
+           (Some [placement]
+             (and (= (.start placement) 0x7fff00000000)
+                  (= (.end placement) 0x7fff1fffffff)
+                  (= (.table-bytes placement) 0x100000))))
+         (match (high-aperture 0x7fff00000000 0x40000000 0x20000000)
+           (None [] true)
+           (Some [_] false))
+         (not (map-system-pages! entries 4 2 (: [0x74000 0x100000000000] (slice u64)) true))
+         (= (load (index entries 2)) 0)
+         (map-system-pages! entries 4 2 (: [0x74000 0x800003000] (slice u64)) true)
+         (= (load (index entries 2)) 0x3000000074077)
+         (= (load (index entries 3)) 0x3000800003077)
+         (map-system-pages! entries 4 1 (: [0xe01000] (slice u64)) false)
+         (= (load (index entries 1)) 0x3000000e01037)
+         (= (load (index entries 0)) 0)
+         (not (map-system-run! entries 4 0xffffffff000 2))
+         (= (load (index entries 0)) 0)
+         (map-system-run! entries 4 0x100000000 4)
+         (= (load (index entries 0)) 0x3000100000077)
+         (= (load (index entries 3)) 0x3000100003077))))

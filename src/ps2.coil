@@ -1,0 +1,140 @@
+(module ps2)
+(import "clock" :as clock)
+(import "pci" :as pci)
+(import "input" :as input)
+
+(export Input initialize! pending? poll!)
+
+(defstruct Input [(extended bool) (remaining u8) (count u8) (flags u8) (x u8)])
+
+(defn await! [(mask u8) (expected u8)] (-> bool)
+  (let [until (clock/deadline 40)]
+    (while (and (!= (& (pci/in8 0x64) mask) expected)
+                (not (clock/expired? until)))
+      (do))
+    (= (& (pci/in8 0x64) mask) expected)))
+
+(defn command! [(value u8)] (-> bool)
+  (and (await! 2 0) (do (pci/out8! 0x64 value) true)))
+
+(defn data! [(value u8)] (-> bool)
+  (and (await! 2 0) (do (pci/out8! 0x60 value) true)))
+
+(defn drain! [] (-> void)
+  (for i (range 0 64)
+    (when (!= (& (pci/in8 0x64) 1) 0) (pci/in8 0x60))))
+
+(defn device-command! [(aux bool) (value u8)] (-> bool)
+  (block :ack
+    (for retry (range 0 3)
+      (when (not (and (or (not aux) (command! 0xd4)) (data! value)))
+        (return-from :ack false))
+      (let [until (clock/deadline 80)]
+        (while (not (clock/expired? until))
+          (let [status (pci/in8 0x64)]
+            (when (!= (& status 1) 0)
+              (let [response (pci/in8 0x60)]
+                (when (= aux (!= (& status 0x20) 0))
+                  (cond (= response 0xfa) (return-from :ack true)
+                        (= response 0xfe) (break)))))))))
+    false))
+
+(defn initialize! [] (-> bool)
+  (and (command! 0xad)
+       (command! 0xa7)
+       (do (drain!) (command! 0x20))
+       (await! 1 1)
+       (let [config (pci/in8 0x60)]
+         (and (command! 0x60)
+              (data! (| (& config 0xfc) 0x40))
+              (command! 0xae)
+              (command! 0xa8)
+              (device-command! false 0xf4)
+              (device-command! true 0xf6)
+              (device-command! true 0xf4)))))
+
+(defn delta [(value u8) (negative bool)] (-> i64)
+  (- (cast i64 value) (if negative 256 0)))
+
+(defn auxiliary! [(state (ptr Input)) (data u8)] (-> (Option input/Event))
+  (cond (= (.count state) 0)
+          (do
+            (when (!= (& data 8) 0)
+              (set! (.flags state) data)
+              (set! (.count state) 1))
+            (None))
+        (= (.count state) 1)
+          (do
+            (set! (.x state) data)
+            (set! (.count state) 2)
+            (None))
+        :else
+          (let [flags (.flags state)]
+            (set! (.count state) 0)
+            (Some (input/Event/Pointer (if (= (& flags 0x40) 0)
+                                     (delta (.x state) (!= (& flags 0x10) 0))
+                                     0)
+                                 (if (= (& flags 0x80) 0)
+                                     (- 0 (delta data (!= (& flags 0x20) 0)))
+                                     0)
+                                 (& flags 7))))))
+
+(defn usage [(code u8) (extended bool)] (-> u8)
+  (if extended
+      (case code
+        0x48 0x52
+        0x50 0x51
+        0x4b 0x50
+        0x4d 0x4f
+        0)
+      (cond (and (>= code 2) (<= code 11)) (+ 0x1e (- code 2))
+            (and (>= code 16) (<= code 25))
+              (get (: [0x14 0x1a 0x08 0x15 0x17 0x1c 0x18 0x0c 0x12 0x13]
+                      (slice u8))
+                   (- (cast i64 code) 16))
+            (and (>= code 30) (<= code 38))
+              (get (: [0x04 0x16 0x07 0x09 0x0a 0x0b 0x0d 0x0e 0x0f] (slice u8))
+                   (- (cast i64 code) 30))
+            (and (>= code 44) (<= code 50))
+              (get (: [0x1d 0x1b 0x06 0x19 0x05 0x11 0x10] (slice u8))
+                   (- (cast i64 code) 44))
+            :else
+              (case code
+                1 0x29
+                12 0x2d
+                14 0x2a
+                15 0x2b
+                51 0x36
+                52 0x37
+                53 0x38
+                57 0x2c
+                0))))
+
+(defn keyboard! [(state (ptr Input)) (data u8)] (-> (Option input/Event))
+  (cond (> (.remaining state) 0)
+          (do (set! (.remaining state) (- (.remaining state) 1)) (None))
+        (= data 0xe0) (do (set! (.extended state) true) (None))
+        (= data 0xe1)
+          (do (set! (.extended state) false) (set! (.remaining state) 5) (None))
+        :else
+          (let [extended (.extended state)]
+            (set! (.extended state) false)
+            (let [key (if (= (& data 0x80) 0) (usage data extended) (: 0 u8))]
+              (if (!= key 0) (Some (input/Event/Key key 0)) (None))))))
+
+(defn poll! [(state (ptr Input))] (-> (Option input/Event))
+  (let [status (pci/in8 0x64)]
+    (if (= (& status 1) 0)
+        (None)
+        (let [data (pci/in8 0x60)]
+          (cond (!= (& status 0xc0) 0)
+                  (do
+                    (set! (.count state) 0)
+                    (set! (.extended state) false)
+                    (set! (.remaining state) 0)
+                    (None))
+                (!= (& status 0x20) 0) (auxiliary! state data)
+                :else (keyboard! state data))))))
+
+(defn pending? [] (-> bool)
+  (!= (& (pci/in8 0x64) 1) 0))

@@ -1,0 +1,68 @@
+(module linux-ne2k)
+(import "clock" :as clock)
+(import "coil.cc" :as cc)
+(import "packet-link" :as packet)
+(import "pci" :as pci)
+
+(export bind!)
+
+(extern open-driver
+        :cc
+        (cc/NativeCc/C)
+        :as
+        "coil_linux_ne2k_open"
+        [u32 u32 u32 u16]
+        (-> bool))
+
+(extern send-frame
+        :cc
+        (cc/NativeCc/C)
+        :as
+        "coil_linux_ne2k_transmit"
+        [(ptr u8) i64]
+        (-> bool))
+
+(extern receive-frame
+        :cc
+        (cc/NativeCc/C)
+        :as
+        "coil_linux_ne2k_receive"
+        [(ptr i64)]
+        (-> (ptr u8)))
+
+(extern release-frame
+        :cc
+        (cc/NativeCc/C)
+        :as
+        "coil_linux_ne2k_release"
+        []
+        (-> void))
+
+(extern mac-byte :cc (cc/NativeCc/C) :as "coil_linux_ne2k_mac" [i64] (-> u8))
+
+(defn transmit! [(context (ptr u8)) (frame (ptr u8)) (length i64)] (-> bool)
+  (send-frame frame length))
+
+(defn receive! [(context (ptr u8)) (length (ptr i64))] (-> (ptr u8))
+  (receive-frame length))
+
+(defn release! [(context (ptr u8))] (-> void)
+  (release-frame))
+
+(defn mac [(context (ptr u8)) (position i64)] (-> u8)
+  (mac-byte position))
+
+(defn bind! [(link (ptr packet/Link))] (-> bool)
+  (let [(mut address) (zeroed pci/Address)]
+    (and (pci/find-device! 0x802910ec (mut address))
+         (open-driver (.bus address)
+                      (.slot address)
+                      (.function address)
+                      (clock/timer-port))
+         (do
+           (set! (.context link) (cast (ptr u8) 0))
+           (set! (.tx link) (fnptr-of transmit!))
+           (set! (.rx link) (fnptr-of receive!))
+           (set! (.release link) (fnptr-of release!))
+           (set! (.mac-byte link) (fnptr-of mac))
+           true))))

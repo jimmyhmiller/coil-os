@@ -1,0 +1,45 @@
+(module usb-bluetooth)
+
+(export hci-interface?)
+
+(defn alternate-zero-hci? [(bytes (slice u8)) (offset i64) (length i64)]
+  (-> bool)
+  (and (>= length 9)
+       (= (get bytes (+ offset 3)) 0)
+       (= (get bytes (+ offset 5)) 0xe0)
+       (= (get bytes (+ offset 6)) 1)
+       (= (get bytes (+ offset 7)) 1)))
+
+(defn endpoint-kind [(bytes (slice u8)) (offset i64)] (-> u8)
+  (let [address (get bytes (+ offset 2))
+        type (& (get bytes (+ offset 3)) 3)
+        input (!= (& address 0x80) 0)]
+    (cond (= (& address 0x0f) 0) 0
+          (and (= type 3) input) 1
+          (and (= type 2) input) 2
+          (= type 2) 4
+          :else 0)))
+
+(defn hci-interface? [(bytes (slice u8))] (-> bool)
+  (let [size (len bytes)
+        (mut offset) 0
+        (mut relevant) false
+        (mut endpoints) (: 0 u8)
+        (mut found) false]
+    (block :result
+      (while (< offset size)
+        (when (< (- size offset) 2)
+          (return-from :result false))
+        (let [length (cast i64 (get bytes offset))
+              kind (get bytes (+ offset 1))]
+          (when (or (< length 2) (> length (- size offset)))
+            (return-from :result false))
+          (cond (= kind 4)
+                  (do
+                    (when (= endpoints 7) (set! found true))
+                    (set! relevant (alternate-zero-hci? bytes offset length))
+                    (set! endpoints 0))
+                (and relevant (= kind 5) (>= length 7))
+                  (set! endpoints (| endpoints (endpoint-kind bytes offset))))
+          (set! offset (+ offset length))))
+      (or found (= endpoints 7)))))

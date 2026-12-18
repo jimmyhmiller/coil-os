@@ -1,0 +1,62 @@
+(module bluetooth-acl)
+
+(export Reassembly receive-fragment!)
+
+(defstruct Reassembly [(used i64) (goal i64)])
+
+(defn word [(bytes (slice u8)) (position i64)] (-> i64)
+  (| (cast i64 (get bytes position))
+     (<< (cast i64 (get bytes (+ position 1))) 8)))
+
+(defn copy! [(output (ptr u8)) (position i64) (bytes (slice u8)) (first i64)]
+  (-> void)
+  (for i (range first (len bytes))
+    (store! (index output (+ position (- i first))) (get bytes i))))
+
+; Return the reassembled packet size, zero while awaiting further
+; fragments, or -1 for a malformed packet belonging to this connection.
+(defn receive-fragment! [(state (ptr Reassembly))
+                         (handle u32)
+                         (fragment (slice u8))
+                         (output (ptr u8))
+                         (capacity i64)] (-> i64)
+  (block
+    :result
+      (let [length (len fragment)]
+        (when (< length 4) (return-from :result -1))
+        (let [header (word fragment 0)
+              payload (- length 4)
+              boundary (& header 0x3000)]
+          (when (!= (& header 0xfff) (cast i64 handle)) (return-from :result 0))
+          (when (or (!= (& header 0xc000) 0)
+                    (!= (word fragment 2) payload)
+                    (= payload 0)
+                    (= boundary 0x3000))
+            (return-from :result -1))
+          (if (= boundary 0x1000)
+              (do
+                (when (or (= (.used state) 0)
+                          (> (+ (.used state) payload) (.goal state)))
+                  (return-from :result -1))
+                (copy! output (.used state) fragment 4)
+                (set! (.used state) (+ (.used state) payload)))
+              (do
+                (when (or (< length 8) (!= (.used state) 0))
+                  (return-from :result -1))
+                (let [goal (+ (word fragment 4) 8)]
+                  (when (or (> goal capacity)
+                            (> length goal)
+                            (> (- goal 4) 65535))
+                    (return-from :result -1))
+                  (copy! output 0 fragment 0)
+                  (set! (.used state) length)
+                  (set! (.goal state) goal))))
+          (if (= (.used state) (.goal state))
+              (let [goal (.goal state)
+                    size (- goal 4)]
+                (store! (index output 2) (cast u8 size))
+                (store! (index output 3) (cast u8 (>> size 8)))
+                (set! (.used state) 0)
+                (set! (.goal state) 0)
+                goal)
+              0)))))

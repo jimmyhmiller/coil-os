@@ -1,0 +1,583 @@
+(module network)
+(import "packet-link" :as link)
+(import "serial" :as serial)
+(import "clock" :as clock)
+
+(export Network resolve! fetch! initialize! print-ip! local-ip gateway-ip)
+
+(const TIMEOUT-MS (: 2000 u64))
+
+(defstruct Network
+  [(device (ptr link/Link))
+   (local u32)
+   (gateway u32)
+   (dns u32)
+   (gateway-mac (array u8 6))
+   (frame (array u8 1514))
+   (identifier u16)
+   (port u16)
+   (sequence u32)])
+
+(defn byte [(bytes (ptr u8)) (offset i64)] (-> u8)
+  (load (index bytes offset)))
+
+(defn put! [(bytes (ptr u8)) (offset i64) (value u8)] (-> void)
+  (store! (index bytes offset) value))
+
+(defn be16 [(bytes (ptr u8)) (offset i64)] (-> u16)
+  (| (<< (cast u16 (byte bytes offset)) 8) (cast u16 (byte bytes (+ offset 1)))))
+
+(defn be32 [(bytes (ptr u8)) (offset i64)] (-> u32)
+  (| (<< (cast u32 (be16 bytes offset)) 16)
+     (cast u32 (be16 bytes (+ offset 2)))))
+
+(defn put16! [(bytes (ptr u8)) (offset i64) (value u16)] (-> void)
+  (put! bytes offset (cast u8 (>> value 8)))
+  (put! bytes (+ offset 1) (cast u8 value)))
+
+(defn put32! [(bytes (ptr u8)) (offset i64) (value u32)] (-> void)
+  (put16! bytes offset (cast u16 (>> value 16)))
+  (put16! bytes (+ offset 2) (cast u16 value)))
+
+(defn sum-words [(bytes (ptr u8)) (length i64)] (-> u32)
+  (let [(mut sum) (: 0 u32)
+        (mut offset) 0]
+    (while (< (+ offset 1) length)
+      (set! sum (+ sum (cast u32 (be16 bytes offset))))
+      (set! offset (+ offset 2)))
+    (when (< offset length)
+      (set! sum (+ sum (<< (cast u32 (byte bytes offset)) 8))))
+    sum))
+
+(defn checksum [(sum u32)] (-> u16)
+  (let [folded (+ (& sum 0xffff) (>> sum 16))]
+    (cast u16 (^ (+ (& folded 0xffff) (>> folded 16)) 0xffff))))
+
+(defn transport-sum [(source u32) (destination u32) (protocol u8) (size i64)]
+  (-> u32)
+  (+ (+ (>> source 16) (& source 0xffff))
+     (+ (+ (>> destination 16) (& destination 0xffff))
+        (+ (cast u32 protocol) (cast u32 size)))))
+
+(defn frame [(network (ptr Network))] (-> (ptr u8))
+  (cast (ptr u8) (field network frame)))
+
+(defn ethernet! [(network (ptr Network)) (destination (ptr u8)) (kind u16)]
+  (-> void)
+  (let [packet (frame network)]
+    (for i (range 0 6)
+      (put! packet
+            i
+            (if (= destination (cast (ptr u8) 0)) 255 (byte destination i)))
+      (put! packet (+ i 6) (link/mac (.device network) i)))
+    (put16! packet 12 kind)))
+
+(defn arp! [(network (ptr Network))
+            (operation u16)
+            (destination (ptr u8))
+            (ip u32)] (-> void)
+  (ethernet! network destination 0x0806)
+  (let [packet (frame network)]
+    (put16! packet 14 1)
+    (put16! packet 16 0x0800)
+    (put16! packet 18 0x0604)
+    (put16! packet 20 operation)
+    (for i (range 0 6)
+      (put! packet (+ i 22) (link/mac (.device network) i))
+      (put! packet (+ i 32) (if (= operation 1) 0 (byte destination i))))
+    (put32! packet 28 (.local network))
+    (put32! packet 38 ip)
+    (link/transmit! (.device network) packet 42)
+    (do)))
+
+(defn ipv4! [(network (ptr Network))
+             (destination u32)
+             (protocol u8)
+             (length i64)] (-> void)
+  (ethernet! network
+             (if (= destination 0xffffffff)
+                 (cast (ptr u8) 0)
+                 (cast (ptr u8) (field network gateway-mac)))
+             0x0800)
+  (let [header (index (frame network) 14)]
+    (put16! header 0 0x4500)
+    (put16! header 2 (cast u16 (+ 20 length)))
+    (set! (.identifier network) (+ (.identifier network) 1))
+    (put16! header 4 (.identifier network))
+    (put16! header 6 0x4000)
+    (put! header 8 64)
+    (put! header 9 protocol)
+    (put16! header 10 0)
+    (put32! header 12 (.local network))
+    (put32! header 16 destination)
+    (put16! header 10 (checksum (sum-words header 20)))))
+
+(defn answer-arp! [(network (ptr Network)) (packet (ptr u8)) (length i64)]
+  (-> void)
+  (when (and (>= length 42)
+             (= (be16 packet 12) 0x0806)
+             (= (be32 packet 14) 0x00010800)
+             (= (be32 packet 18) 0x06040001)
+             (= (be32 packet 38) (.local network)))
+    (arp! network 2 (index packet 22) (be32 packet 28))))
+
+(defn initialize! [(network (ptr Network)) (device (ptr link/Link))] (-> bool)
+  (block :ready
+    (set! (.device network) device)
+    (set! (.port network) 49151)
+    (set! (.sequence network) (clock/nonce))
+    (when (not (configure! network)) (return-from :ready false))
+    (block :found
+      (for attempt (range 0 3)
+        (arp! network 1 (cast (ptr u8) 0) (.gateway network))
+        (let [until (clock/deadline TIMEOUT-MS)]
+          (while (not (clock/expired? until))
+            (let [(mut length) 0
+                  packet (link/receive! device (mut length))]
+              (when (!= packet (cast (ptr u8) 0))
+                (if (and (>= length 42)
+                         (= (be16 packet 12) 0x0806)
+                         (= (be32 packet 14) 0x00010800)
+                         (= (be32 packet 18) 0x06040002)
+                         (= (be32 packet 28) (.gateway network))
+                         (= (be32 packet 38) (.local network)))
+                    (do
+                      (for i (range 0 6)
+                        (put! (cast (ptr u8) (field network gateway-mac))
+                              i
+                              (byte packet (+ i 22))))
+                      (link/release! device)
+                      (return-from :found true))
+                    (link/release! device)))))))
+      false)))
+
+(defn wait-ip! [(network (ptr Network))
+                (source u32)
+                (protocol u8)
+                (length (ptr i64))] (-> (ptr u8))
+  (let [device (.device network)]
+    (block :found
+      (let [until (clock/deadline TIMEOUT-MS)]
+        (while (not (clock/expired? until))
+          (let [(mut size) 0
+                packet (link/receive! device (mut size))]
+            (when (!= packet (cast (ptr u8) 0))
+              (when (and (>= size 34)
+                         (= (be16 packet 12) 0x0800)
+                         (= (>> (byte packet 14) 4) 4)
+                         (= (byte packet 23) protocol)
+                         (or (= source 0) (= (be32 packet 26) source))
+                         (or (= (.local network) 0)
+                             (= (be32 packet 30) (.local network)))
+                         (= (& (be16 packet 20) 0x3fff) 0))
+                (let [header (* (cast i64 (& (byte packet 14) 15)) 4)
+                      total (cast i64 (be16 packet 16))]
+                  (when (and (>= header 20)
+                             (>= total header)
+                             (<= (+ total 14) size)
+                             (= (checksum (sum-words (index packet 14) header))
+                                0))
+                    (store! length (- total header))
+                    (return-from :found (index packet (+ 14 header))))))
+              (answer-arp! network packet size)
+              (link/release! device)))))
+      (cast (ptr u8) 0))))
+
+(defn next-port! [(network (ptr Network))] (-> u16)
+  (set! (.port network)
+        (if (= (.port network) 65535) 49152 (+ (.port network) 1)))
+  (.port network))
+
+(defn dns-name! [(destination (ptr u8)) (host (slice u8))] (-> i64)
+  (block :result
+    (when (or (= (len host) 0) (> (len host) 253)) (return-from :result 0))
+    (let [(mut count-at) 0
+          (mut size) 1]
+      (for ch host
+        (if (= ch 46)
+            (do
+              (when (= (- size count-at) 1) (return-from :result 0))
+              (put! destination count-at (cast u8 (- (- size count-at) 1)))
+              (set! count-at size))
+            (do
+              (when (or (> (- size count-at) 63)
+                        (not (or (and (>= ch 48) (<= ch 57))
+                                 (and (>= ch 65) (<= ch 90))
+                                 (and (>= ch 97) (<= ch 122))
+                                 (= ch 45))))
+                (return-from :result 0))
+              (put! destination size ch)))
+        (set! size (+ size 1)))
+      (when (= (- size count-at) 1) (return-from :result 0))
+      (put! destination count-at (cast u8 (- (- size count-at) 1)))
+      (put! destination size 0)
+      (+ size 1))))
+
+(defn skip-name [(message (ptr u8)) (size i64) (start i64)] (-> i64)
+  (block :result
+    (let [(mut position) start]
+      (while (< position size)
+        (let [label (byte message position)]
+          (cond (= label 0) (return-from :result (+ position 1))
+                (= (& label 0xc0) 0xc0)
+                  (return-from
+                    :result (if (< (+ position 1) size) (+ position 2) 0))
+                (> label 63) (return-from :result 0))
+          (set! position (+ position (+ 1 (cast i64 label)))))))
+    0))
+
+(defn dns-answer [(message (ptr u8)) (size i64) (id u16)] (-> u32)
+  (block :result
+    (when (or (< size 12)
+              (!= (be16 message 0) id)
+              (!= (& (be16 message 2) 0xfa0f) 0x8000)
+              (!= (be16 message 4) 1))
+      (return-from :result 0))
+    (let [question-end (skip-name message size 12)
+          (mut position) (+ question-end 4)]
+      (when (= question-end 0) (return-from :result 0))
+      (for i (range 0 (cast i64 (be16 message 6)))
+        (let [name-end (skip-name message size position)]
+          (when (or (= name-end 0) (> (+ name-end 10) size))
+            (return-from :result 0))
+          (let [length (cast i64 (be16 message (+ name-end 8)))
+                data (+ name-end 10)]
+            (when (> (+ data length) size) (return-from :result 0))
+            (when (and (= (be32 message name-end) 0x00010001) (= length 4))
+              (return-from :result (be32 message data)))
+            (set! position (+ data length))))))
+    0))
+
+(defn resolve! [(network (ptr Network)) (host (slice u8))] (-> u32)
+  (block
+    :result
+      (let [port (next-port! network)
+            udp (index (frame network) 34)
+            message (index udp 8)
+            length (dns-name! (index message 12) host)]
+        (when (= length 0) (return-from :result 0))
+        (let [size (+ length 24)]
+          (put16! udp 0 port)
+          (put16! udp 2 53)
+          (put16! udp 4 (cast u16 size))
+          (put16! udp 6 0)  ; IPv4 UDP permits an omitted checksum.
+          (put16! message 0 port)
+          (put16! message 2 0x0100)
+          (put16! message 4 1)
+          (put16! message 6 0)
+          (put32! message 8 0)
+          (put32! message (+ 12 length) 0x00010001)
+          (ipv4! network (.dns network) 17 size)
+          (when (not (link/transmit! (.device network)
+                                     (frame network)
+                                     (+ size 34)))
+            (return-from :result 0))
+          (let [(mut length) 0
+                reply (wait-ip! network (.dns network) 17 (mut length))]
+            (when (= reply (cast (ptr u8) 0)) (return-from :result 0))
+            (let [address
+                    (if (and (>= length 8)
+                             (= (be16 reply 0) 53)
+                             (= (be16 reply 2) port)
+                             (>= (be16 reply 4) 8)
+                             (<= (cast i64 (be16 reply 4)) length)
+                             (or (= (be16 reply 6) 0)
+                                 (= (checksum (+ (transport-sum (.dns network)
+                                                                (.local network)
+                                                                17
+                                                                (cast i64
+                                                                      (be16 reply
+                                                                            4)))
+                                                 (sum-words reply
+                                                            (cast i64
+                                                                  (be16 reply 4)))))
+                                    0)))
+                        (dns-answer (index reply 8)
+                                    (- (cast i64 (be16 reply 4)) 8)
+                                    port)
+                        0)]
+              (link/release! (.device network))
+              address))))))
+
+(defn decimal! [(value u8)] (-> void)
+  (let [hundreds (/ value 100)
+        tens (% (/ value 10) 10)]
+    (when (> hundreds 0) (serial/write! (+ 48 hundreds)))
+    (when (or (> hundreds 0) (> tens 0)) (serial/write! (+ 48 tens)))
+    (serial/write! (+ 48 (% value 10)))))
+
+(defn print-ip! [(address u32)] (-> void)
+  (for i (range 0 4)
+    (when (> i 0) (serial/write! 46))
+    (decimal! (cast u8 (>> address (cast u32 (* (- 3 i) 8)))))))
+
+(defn tcp! [(network (ptr Network))
+            (address u32)
+            (port u16)
+            (sequence u32)
+            (ack u32)
+            (flags u8)
+            (size i64)] (-> bool)
+  (let [tcp (index (frame network) 34)
+        length (+ 20 size)]
+    (put16! tcp 0 port)
+    (put16! tcp 2 80)
+    (put32! tcp 4 sequence)
+    (put32! tcp 8 ack)
+    (put! tcp 12 0x50)
+    (put! tcp 13 flags)
+    (put16! tcp 14 4096)
+    (put32! tcp 16 0)
+    (put16! tcp
+            16
+            (checksum (+ (transport-sum (.local network) address 6 length)
+                         (sum-words tcp length))))
+    (ipv4! network address 6 length)
+    (link/transmit! (.device network) (frame network) (+ 34 length))))
+
+(defn wait-tcp! [(network (ptr Network))
+                 (address u32)
+                 (port u16)
+                 (length (ptr i64))] (-> (ptr u8))
+  (block :result
+    (for attempt (range 0 16)
+      (let [packet (wait-ip! network address 6 length)]
+        (when (= packet (cast (ptr u8) 0)) (return-from :result packet))
+        (when (and (>= (load length) 20)
+                   (= (be16 packet 0) 80)
+                   (= (be16 packet 2) port)
+                   (>= (>> (byte packet 12) 4) 5)
+                   (<= (* (cast i64 (>> (byte packet 12) 4)) 4) (load length))
+                   (= (checksum (+ (transport-sum address
+                                                  (.local network)
+                                                  6
+                                                  (load length))
+                                   (sum-words packet (load length))))
+                      0))
+          (return-from :result packet))
+        (link/release! (.device network))))
+    (cast (ptr u8) 0)))
+
+(defn append! [(destination (ptr u8)) (offset i64) (text (slice u8))] (-> i64)
+  (for i (range 0 (len text)) (put! destination (+ offset i) (get text i)))
+  (+ offset (len text)))
+
+(defn request! [(network (ptr Network)) (host (slice u8))] (-> i64)
+  (let [payload (index (frame network) 54)
+        host-offset (append! payload 0 "GET / HTTP/1.0\r\nHost: ")
+        end (append! payload host-offset host)]
+    (append! payload end "\r\nConnection: close\r\n\r\n")))
+
+(defn response-byte! [(ch u8)] (-> void)
+  ; Keep terminal controls from the remote server out of the console.
+  (cond (= ch 10) (do (serial/write! 13) (serial/write! 10))
+        (and (>= ch 32) (< ch 127)) (serial/write! ch)
+        (= ch 9) (serial/write! 32)))
+
+(defn fetch! [(network (ptr Network)) (host (slice u8))] (-> bool)
+  (block :result
+    (let [address (resolve! network host)
+          device (.device network)
+          port (next-port! network)
+          (mut length) 0
+          (mut expected) (: 0 u32)]
+      (when (= address 0)
+        (serial/text! "DNS lookup failed.\n")
+        (return-from :result false))
+      (serial/text! "Connecting to ")
+      (print-ip! address)
+      (serial/text! ":80\n")
+      (set! (.sequence network) (+ (.sequence network) 65537))
+      (let [initial (.sequence network)]
+        (when (not (tcp! network address port initial 0 2 0))
+          (return-from :result false))
+        (let [syn (wait-tcp! network address port (mut length))]
+          (when (= syn (cast (ptr u8) 0)) (return-from :result false))
+          (let [valid
+                  (and (= (& (byte syn 13) 0x17) 0x12)
+                       (= (be32 syn 8) (+ initial 1)))]
+            (set! expected (+ (be32 syn 4) 1))
+            (link/release! device)
+            (when (not valid) (return-from :result false))))
+        (let [size (request! network host)
+              next (+ (+ initial 1) (cast u32 size))
+              (mut received) 0]
+          (when (not (tcp! network
+                           address
+                           port
+                           (+ initial 1)
+                           expected
+                           0x18
+                           size))
+            (return-from :result false))
+          (for segment (range 0 512)
+            (let [packet (wait-tcp! network address port (mut length))]
+              (when (= packet (cast (ptr u8) 0))
+                (return-from :result false))
+              (let [flags (byte packet 13)
+                    header (* (cast i64 (>> (byte packet 12) 4)) 4)
+                    bytes (- length header)
+                    seq (be32 packet 4)
+                    acknowledged (be32 packet 8)
+                    fin (!= (& flags 1) 0)]
+                (when (!= (& flags 4) 0)
+                  (link/release! device)
+                  (return-from :result false))
+                (when (and (= seq expected)
+                           (= acknowledged next)
+                           (or (> bytes 0) fin))
+                  (for i (range 0 bytes)
+                    (when (< received 16384)
+                      (response-byte! (byte packet (+ header i))))
+                    (set! received (+ received 1)))
+                  (set! expected (+ expected (+ (cast u32 bytes) (if fin 1 0))))
+                  (when (or fin (>= received 16384))
+                    (link/release! device)
+                    ; Release the peer promptly. This console does not keep persistent sockets.
+                    (tcp! network
+                          address
+                          port
+                          next
+                          expected
+                          (if fin 0x11 0x14)
+                          0)
+                    (when (>= received 16384)
+                      (serial/text! "\n[output limited]\n"))
+                    (return-from :result (> received 0))))
+                (link/release! device)
+                (when (or (> bytes 0) fin)
+                  (tcp! network address port next expected 0x10 0))))))))
+    false))
+
+(defstruct Lease [(address u32) (gateway u32) (dns u32) (server u32) (kind u8)])
+
+(defn local-ip [(network (ptr Network))] (-> u32)
+  (.local network))
+
+(defn gateway-ip [(network (ptr Network))] (-> u32)
+  (.gateway network))
+
+(defn dhcp-request! [(network (ptr Network))
+                     (transaction u32)
+                     (kind u8)
+                     (address u32)
+                     (server u32)] (-> bool)
+  (let [udp (index (frame network) 34)
+        message (index udp 8)]
+    (for i (range 0 300) (put! message i 0))
+    (put16! udp 0 68)
+    (put16! udp 2 67)
+    (put16! udp 4 308)
+    (put16! udp 6 0)
+    (put32! message 0 0x01010600)
+    (put32! message 4 transaction)
+    (put16! message 10 0x8000)  ; request a broadcast reply before owning an address
+    (for i (range 0 6) (put! message (+ 28 i) (link/mac (.device network) i)))
+    (put32! message 236 0x63825363)
+    (put! message 240 53)
+    (put! message 241 1)
+    (put! message 242 kind)
+    (put! message 243 55)
+    (put! message 244 3)
+    (put! message 245 1)
+    (put! message 246 3)
+    (put! message 247 6)
+    (if (= kind 3)
+        (do
+          (put16! message 248 0x3204)
+          (put32! message 250 address)
+          (put16! message 254 0x3604)
+          (put32! message 256 server)
+          (put! message 260 255))
+        (put! message 248 255))
+    (ipv4! network 0xffffffff 17 308)
+    (link/transmit! (.device network) (frame network) 342)))
+
+(defn dhcp-options! [(message (ptr u8)) (size i64) (lease (ptr Lease))]
+  (-> bool)
+  (block :result
+    (let [(mut offset) 240]
+      (while (< offset size)
+        (let [option (byte message offset)]
+          (cond (= option 255) (return-from :result true)
+                (= option 0) (set! offset (+ offset 1))
+                :else
+                  (do
+                    (when (>= (+ offset 1) size) (return-from :result false))
+                    (let [length (cast i64 (byte message (+ offset 1)))
+                          value (+ offset 2)]
+                      (when (> (+ value length) size)
+                        (return-from :result false))
+                      (cond (and (= option 53) (= length 1))
+                              (set! (.kind lease) (byte message value))
+                            (and (= option 54) (= length 4))
+                              (set! (.server lease) (be32 message value))
+                            (and (= option 3) (>= length 4))
+                              (set! (.gateway lease) (be32 message value))
+                            (and (= option 6) (>= length 4))
+                              (set! (.dns lease) (be32 message value)))
+                      (set! offset (+ value length))))))))
+    false))
+
+(defn dhcp-reply! [(network (ptr Network))
+                   (transaction u32)
+                   (kind u8)
+                   (lease (ptr Lease))] (-> bool)
+  (block :result
+    (for candidate (range 0 8)
+      (let [(mut length) 0
+            udp (wait-ip! network 0 17 (mut length))]
+        (when (= udp (cast (ptr u8) 0)) (return-from :result false))
+        (let [message (index udp 8)
+              valid
+                (and (>= length 248)
+                     (= (be16 udp 0) 67)
+                     (= (be16 udp 2) 68)
+                     (>= (be16 udp 4) 248)
+                     (<= (cast i64 (be16 udp 4)) length)
+                     (= (byte message 0) 2)
+                     (= (byte message 1) 1)
+                     (= (byte message 2) 6)
+                     (= (be32 message 4) transaction)
+                     (= (be32 message 236) 0x63825363))
+              (mut ours) valid]
+          (when valid
+            (for i (range 0 6)
+              (when (!= (byte message (+ i 28)) (link/mac (.device network) i))
+                (set! ours false))))
+          (when ours
+            (store! lease (zeroed Lease))
+            (set! (.address lease) (be32 message 16))
+            (set! ours
+                  (dhcp-options! message (- (cast i64 (be16 udp 4)) 8) lease)))
+          (link/release! (.device network))
+          (when (and ours
+                     (= (.kind lease) kind)
+                     (!= (.address lease) 0)
+                     (!= (.server lease) 0))
+            (return-from :result true)))))
+    false))
+
+(defn configure! [(network (ptr Network))] (-> bool)
+  (block :result
+    (for attempt (range 0 3)
+      (let [transaction (clock/nonce)
+            (mut offer) (zeroed Lease)
+            (mut ack) (zeroed Lease)]
+        (when (and (dhcp-request! network transaction 1 0 0)
+                   (dhcp-reply! network transaction 2 (mut offer))
+                   (dhcp-request! network
+                                  transaction
+                                  3
+                                  (.address offer)
+                                  (.server offer))
+                   (dhcp-reply! network transaction 5 (mut ack))
+                   (= (.server ack) (.server offer))
+                   (= (.address ack) (.address offer))
+                   (!= (.gateway ack) 0)
+                   (!= (.dns ack) 0))
+          (set! (.local network) (.address ack))
+          (set! (.gateway network) (.gateway ack))
+          (set! (.dns network) (.dns ack))
+          (return-from :result true))))
+    false))

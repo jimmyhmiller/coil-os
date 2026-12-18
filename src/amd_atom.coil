@@ -1,0 +1,64 @@
+(module amd-atom)
+
+(export data-table
+        firmware-reserved-vram
+        FIRMWARE-INFO
+        GRAPHICS-INFO
+        DISPLAY-OBJECTS
+        DISPLAY-CONTROLLER)
+
+(const ROM-HEADER-POINTER 0x48)
+
+(const MASTER-DATA-POINTER 32)
+
+(const TABLE-HEADER-SIZE 4)
+
+(const FIRMWARE-INFO 4)
+
+(const GRAPHICS-INFO 14)
+
+(const DISPLAY-OBJECTS 22)
+
+(const DISPLAY-CONTROLLER 27)
+
+(defn word [(bytes (slice u8)) (offset i64)] (-> i64)
+  (| (cast i64 (get bytes offset))
+     (<< (cast i64 (get bytes (+ offset 1))) 8)))
+
+(defn table-at [(image (slice u8)) (offset i64)] (-> (slice u8))
+  (if (and (> offset 0) (<= (+ offset TABLE-HEADER-SIZE) (len image)))
+      (let [size (word image offset)]
+        (if (and (>= size TABLE-HEADER-SIZE) (<= (+ offset size) (len image)))
+            (slice::new (index (slice::data image) offset) size)
+            (zeroed (slice u8))))
+      (zeroed (slice u8))))
+
+(defn data-table [(image (slice u8)) (entry i64)] (-> (slice u8))
+  (block :result
+    (when (or (< (len image) (+ ROM-HEADER-POINTER 2))
+              (< entry 0)
+              (>= entry 35))
+      (return-from :result (zeroed (slice u8))))
+    (let [header (table-at image (word image ROM-HEADER-POINTER))]
+      (when (or (< (len header) (+ MASTER-DATA-POINTER 2))
+                (!= (get header 2) 2)
+                (!= (word header 4) 0x5441)
+                (!= (word header 6) 0x4d4f))
+        (return-from :result (zeroed (slice u8))))
+      (let [directory (table-at image (word header MASTER-DATA-POINTER))
+            offset (+ TABLE-HEADER-SIZE (* entry 2))]
+        (if (and (<= (+ offset 2) (len directory))
+                 (= (get directory 2) 2)
+                 (= (get directory 3) 1))
+            (table-at image (word directory offset))
+            (zeroed (slice u8)))))))
+
+; Linux amdgpu_atomfirmware_get_fw_reserved_fb_size uses this field
+; in FirmwareInfo revisions 3.4 and 3.5.
+(defn firmware-reserved-vram [(image (slice u8))] (-> (Option u64))
+  (let [table (data-table image FIRMWARE-INFO)]
+    (if (and (>= (len table) 88) (= (get table 2) 3)
+             (or (= (get table 3) 4) (= (get table 3) 5)))
+        (let [kb (| (cast u64 (word table 84)) (<< (cast u64 (word table 86)) 16))]
+          (Some (<< kb 10)))
+        (None))))

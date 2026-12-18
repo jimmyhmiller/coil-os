@@ -1,0 +1,106 @@
+(module linux-bochs)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as primitive)
+(import "pci" :as pci)
+
+(export initialize! flip! back-buffer WIDTH HEIGHT)
+
+(extern open-display
+        :cc
+        (cc/NativeCc/C)
+        :as
+        "coil_linux_bochs_open"
+        [u32 u32 u32 u32 u8]
+        (-> (ptr u32)))
+
+(extern show-page :cc (cc/NativeCc/C) :as "coil_linux_bochs_show" [u32] (-> bool))
+
+(const WIDTH 960)
+
+(const HEIGHT 540)
+
+(const PIXELS (* WIDTH HEIGHT))
+
+(defn current-page [] (-> (ptr u32))
+  (primitive/alloc-static u32))
+
+(defn video-memory [] (-> (ptr (ptr u32)))
+  (primitive/alloc-static (ptr u32)))
+
+(defn back-buffer [] (-> (ptr u32))
+  (index (load (video-memory))
+         (* (cast i64 (^ (load (current-page)) 1)) PIXELS)))
+
+(defn attach! [(address pci/Address)] (-> (ptr u32))
+  (let [framebuffer (pci/read-config address 0x10)
+        registers (pci/read-config address 0x18)
+        fb (& framebuffer 0xfffffff0)
+        regs (& registers 0xfffffff0)
+        command (& (pci/read-config address 4) 0xffff)
+        revision (cast u8 (pci/read-config address 8))]
+    (if (or (= fb 0)
+            (= regs 0)
+            (!= (& framebuffer 7) 0)
+            (!= (& registers 7) 0))
+        (cast (ptr u32) 0)
+        (let [(mut fb-size) (pci/firmware-bar-size address 0 (cast u64 fb))
+              (mut regs-size) (pci/firmware-bar-size address 2 (cast u64 regs))]
+          (when (or (= fb-size 0)
+                    (= regs-size 0)
+                    (> fb-size 0xffffffff)
+                    (> regs-size 0xffffffff))
+            (pci/write-config! address 4 (& command 0xfffd))
+            (set! fb-size
+                  (cast u64 (pci/aperture-size! address 0x10 framebuffer)))
+            (set! regs-size
+                  (cast u64 (pci/aperture-size! address 0x18 registers))))
+          (pci/write-config! address 4 (| command 2))
+          (let [pixels
+                  (open-display fb
+                                (cast u32 fb-size)
+                                regs
+                                (cast u32 regs-size)
+                                revision)]
+            (when (= pixels (cast (ptr u32) 0))
+              (pci/write-config! address 4 command))
+            pixels)))))
+
+(defn paint! [(pixels (ptr u32)) (page i64)] (-> void)
+  (let [background (if (= page 0) (: 0x00132032 u32) (: 0x002e1b37 u32))
+        accent (if (= page 0) (: 0x0045d9b8 u32) (: 0x00ef8e61 u32))]
+    (for y (range 0 HEIGHT)
+      (for x (range 0 WIDTH)
+        (let [color
+                (cond (< y 12) accent
+                      (and (>= x 72) (< x 888) (>= y 92) (< y 448))
+                        (cond (< y 140) accent
+                              (and (>= x 120) (< x 840) (>= y 192) (< y 400))
+                                (if (= (% (/ x 40) 2) 0)
+                                    accent
+                                    (: 0x00e4eef7 u32))
+                              :else (: 0x002b374c u32))
+                      :else background)]
+          (primitive/volatile-store! (index pixels
+                                            (+ (* page PIXELS)
+                                               (+ (* y WIDTH) x)))
+                                     color))))))
+
+(defn initialize! [] (-> bool)
+  (let [(mut address) (zeroed pci/Address)]
+    (if (not (pci/find-device! 0x11111234 (mut address)))
+        false
+        (let [pixels (attach! address)]
+          (if (= pixels (cast (ptr u32) 0))
+              false
+              (do
+                (store! (video-memory) pixels)
+                (paint! pixels 0)
+                (paint! pixels 1)
+                (store! (current-page) 0)
+                (show-page 0)))))))
+
+(defn flip! [] (-> bool)
+  (let [next (^ (load (current-page)) 1)]
+    (if (show-page next)
+        (do (store! (current-page) next) true)
+        false)))

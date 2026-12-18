@@ -1,0 +1,476 @@
+(module physical-mapping)
+(import "coil.primitive" :as primitive)
+(import "paging" :as paging)
+(import "physical-memory" :as memory)
+
+(export reserve-mmio-window! map-route uncached-identity-range? map! map-failure map-framebuffer! map-code-page! unmap! verify!)
+
+(const PAGE (: 4096 u64))
+
+(const HUGE (: 2097152 u64))
+
+(const SLOT-SIZE (: 0x8000000000 u64))
+
+(const ADDRESS-SLOT (: 416 u64))
+
+(const UPPER-BASE (: 0xffff800000000000 u64))
+
+(const SLOT-COUNT 16)
+
+(const PHYSICAL-LIMIT (: 0x0010000000000000 u64))
+
+(defn entry [(table u64) (index-number u64)] (-> (ptr u64))
+  (index (cast (ptr u64) table) (cast i64 index-number)))
+
+(defn get-entry [(table u64) (index-number u64)] (-> u64)
+  (primitive/volatile-load u64 (entry table index-number)))
+
+(defn set-entry! [(table u64) (index-number u64) (value u64)] (-> void)
+  (primitive/volatile-store! (entry table index-number) value))
+
+(defn new-table! [] (-> u64)
+  (let [page (memory/allocate! 1 PAGE 0x0000800000000000)]
+    (when (!= page 0)
+      (for i (range 0 512) (set-entry! page (cast u64 i) 0)))
+    page))
+
+(defn present? [(value u64)] (-> bool)
+  (!= (& value 1) 0))
+
+(defn ensure-child! [(table u64) (position u64)] (-> u64)
+  (let [value (get-entry table position)]
+    (if (present? value)
+        (& value paging/FRAME-MASK)
+        (let [child (new-table!)]
+          (when (!= child 0) (set-entry! table position (| child 3)))
+          child))))
+
+(defstruct Root [(physical u64) (directory u64)])
+
+(defn owned-root [] (-> (ptr Root))
+  (primitive/alloc-static Root))
+
+(defn copy-table! [(source u64) (destination u64)] (-> void)
+  (for i (range 0 512)
+    (let [position (cast u64 i)]
+      (set-entry! destination position (get-entry source position)))))
+
+(defn top-directory! [] (-> u64)
+  (block
+    :result
+      (let [state (owned-root)
+            initial (paging/cr3)
+            root (& initial paging/FRAME-MASK)
+            five-level (!= (& (paging/cr4) 0x1000) 0)]
+        (when (!= (.physical state) 0)
+          (return-from
+            :result (if (= root (.physical state)) (.directory state) 0)))
+        ; Firmware can protect its own page tables against writes. Preserve
+        ; its mappings by installing copies of the levels this window modifies.
+        (let [clone (new-table!)]
+          (when (= clone 0) (return-from :result 0))
+          (copy-table! root clone)
+          (let [directory (if five-level (new-table!) clone)]
+            (when (= directory 0)
+              (memory/release! clone)
+              (return-from :result 0))
+            (when five-level
+              (let [upper (get-entry root 511)]
+                (when (present? upper)
+                  (copy-table! (& upper paging/FRAME-MASK) directory))
+                (set-entry! clone
+                            511
+                            (| directory
+                               (if (present? upper)
+                                   (& upper
+                                      (^ paging/FRAME-MASK 0xffffffffffffffff))
+                                   3)))))
+            (paging/set-root! (| clone (& initial 4095)))
+            (set! (.physical state) clone)
+            (set! (.directory state) directory)
+            directory)))))
+
+(defn free-subtree! [(table u64) (level u32)] (-> void)
+  (when (> level 1)
+    (for i (range 0 512)
+      (let [value (get-entry table (cast u64 i))]
+        (when (and (present? value) (= (& value 0x80) 0))
+          (free-subtree! (& value paging/FRAME-MASK) (- level 1))))))
+  (memory/release! table))
+
+(defn pat-index [(pat u64) (memory-type u8)] (-> u64)
+  (block :result
+    (for i (range 0 8)
+      (when (= (cast u8 (>> pat (cast u64 (* i 8)))) memory-type)
+        (return-from :result (cast u64 i))))
+    8))
+
+(defn cache-index [(memory-type u8)] (-> u64)
+  (pat-index (paging/pat) memory-type))
+
+(defn framebuffer-cache-type [(pat u64)] (-> u8)
+  (if (= (pat-index pat 1) 8) 0 1))
+
+(defn uncached-identity-range? [(physical u64) (pages u64)] (-> bool)
+  (block :result
+    (let [pat (paging/pat)]
+      (for i (range 0 (cast i64 pages))
+        (let [slot (paging/identity-cache-index (+ physical (* (cast u64 i) PAGE)))]
+          (when (or (= slot 8) (!= (cast u8 (>> pat (* slot 8))) 0))
+            (return-from :result false)))))
+    true))
+
+(defn cache-flags [(index-number u64) (huge bool)] (-> u64)
+  (| (<< (& index-number 3) 3)
+     (if (= (& index-number 4) 0)
+         0
+         (if huge 0x1000 0x80))))
+
+(defn populate! [(directory u64)
+                 (initial u64)
+                 (physical u64)
+                 (pages u64)
+                 (cache u64)
+                 (writable bool)] (-> bool)
+  (block
+    :result
+      (let [(mut offset) initial
+            (mut base) physical
+            (mut remaining) pages
+            access (if writable (: 3 u64) (: 1 u64))]
+        (while (> remaining 0)
+          (let [pd (ensure-child! directory (& (>> offset 30) 511))]
+            (when (= pd 0) (return-from :result false))
+            (let [index-number (& (>> offset 21) 511)
+                  huge (and (>= remaining 512) (= (& offset (- HUGE 1)) 0))
+                  run (if huge (: 512 u64) (: 1 u64))]
+              (if huge
+                  (set-entry! pd
+                              index-number
+                              (| base (| (| access 0x80) (cache-flags cache true))))
+                  (let [pt (ensure-child! pd index-number)]
+                    (when (= pt 0) (return-from :result false))
+                    (set-entry! pt
+                                (& (>> offset 12) 511)
+                                (| base (| access (cache-flags cache false))))))
+              (set! offset (+ offset (* run PAGE)))
+              (set! base (+ base (* run PAGE)))
+              (set! remaining (- remaining run)))))
+        true)))
+
+(defstruct Mapping [(address u64) (directory u64) (slot u64) (previous u64) (subslot u64)])
+
+(defn available-slot [(root u64) (lower bool)] (-> u64)
+  (block :result
+    (for i (range 0 256)
+      (let [slot (+ 256 (& (+ (- ADDRESS-SLOT 256) (cast u64 i)) 255))]
+        (when (not (present? (get-entry root slot)))
+          (return-from :result slot))))
+    ; Reserve an alias only above the firmware-described physical map.
+    ; The canonical lower range uses PML5 slot 0 on five-level machines,
+    ; whereas this directory belongs to slot 511.
+    (when lower
+      (for i (range 0 128)
+        (let [slot (- 255 (cast u64 i))]
+          (when (and (not (present? (get-entry root slot)))
+                     (memory/above-firmware-memory? (* slot SLOT-SIZE)))
+            (return-from :result slot)))))
+    512))
+
+(defn record [(position i64)] (-> (ptr Mapping))
+  (index (cast (ptr Mapping) (primitive/alloc-static (array Mapping 16)))
+         position))
+
+(defn slot-in-use? [(slot u64)] (-> bool)
+  (block :result
+    (for i (range 0 SLOT-COUNT)
+      (let [saved (record i)]
+        (when (and (!= (.address saved) 0) (= (.slot saved) slot))
+          (return-from :result true))))
+    false))
+
+(defn empty-subslot [(directory u64)] (-> u64)
+  (block :result
+    (for i (range 0 512)
+      (when (not (present? (get-entry directory (cast u64 i))))
+        (return-from :result (cast u64 i))))
+    512))
+
+(defn nested-slot [(root u64)] (-> u64)
+  (block :result
+    (for i (range 256 512)
+      (let [slot (cast u64 i)
+            old (get-entry root slot)
+            directory (& old paging/FRAME-MASK)]
+        (when (and (= (& old 3) 3) (!= directory 0)
+                   (not (slot-in-use? slot)) (paging/identity-mapped? directory))
+          (let [subslot (empty-subslot directory)]
+            (when (< subslot 512)
+              (return-from :result (+ (* slot 512) subslot)))))))
+    0))
+
+(defn free-mapping! [(directory u64) (subslot u64)] (-> void)
+  (if (= subslot 512)
+      (free-subtree! directory 3)
+      (do
+        (let [value (get-entry directory subslot)]
+          (when (present? value)
+            (free-subtree! (& value paging/FRAME-MASK) 2)))
+        (memory/release! directory)
+        (do))))
+
+(defstruct ReservedWindow [(physical u64) (address u64) (pages u64) (cache u64)])
+
+(const RESERVED-WINDOWS 4)
+
+(defn reserved-window [(slot i64)] (-> (ptr ReservedWindow))
+  (index (cast (ptr ReservedWindow)
+               (primitive/alloc-static (array ReservedWindow RESERVED-WINDOWS))) slot))
+
+(defn reserve-record [(physical u64) (pages u64) (cache u64)] (-> (Option (ptr ReservedWindow)))
+  (block :result
+    (let [(mut free) (: (None) (Option (ptr ReservedWindow)))]
+      (for slot (range 0 RESERVED-WINDOWS)
+        (let [saved (reserved-window slot)]
+          (cond (= (.address saved) 0) (set! free (Some saved))
+                (and (= physical (.physical saved)) (= pages (.pages saved))
+                     (= cache (.cache saved))) (return-from :result (Some saved)))))
+      free)))
+
+; Borrow the virtual address of two MiB of RAM that Coil owns. Clone
+; its paging path before replacing the leaf, leaving firmware mappings intact.
+(defn reserve-mmio-window! [(physical u64) (pages u64) (memory-type u8)] (-> u64)
+  (block :result
+    (let [cache (cache-index memory-type)
+          saved (match (reserve-record physical pages cache)
+                  (Some [record] record)
+                  (None [] (return-from :result 0)))]
+      (when (!= (.address saved) 0) (return-from :result (.address saved)))
+      (when (or (= pages 0) (> pages 512) (= cache 8)
+                (!= (& physical 4095) 0)
+                (>= physical PHYSICAL-LIMIT)
+                (> pages (/ (- PHYSICAL-LIMIT physical) PAGE)))
+        (return-from :result 0))
+      (let [root (top-directory!)]
+        (when (= root 0) (return-from :result 0))
+        (let [address (memory/allocate! 512 HUGE 0x0000800000000000)]
+          (when (= address 0) (return-from :result 0))
+          (let [five-level (!= (& (paging/cr4) 0x1000) 0)
+                pml5 (.physical (owned-root))
+                old-lower (if five-level (get-entry pml5 0) (: 0 u64))
+                old-root (if five-level (& old-lower paging/FRAME-MASK) root)
+                pml4 (if five-level (new-table!) root)
+                pml4-index (& (>> address 39) 511)
+                pdpt-index (& (>> address 30) 511)
+                pd-index (& (>> address 21) 511)
+                old-pml4 (get-entry old-root pml4-index)
+                old-pdpt (& old-pml4 paging/FRAME-MASK)
+                old-pdp (get-entry old-pdpt pdpt-index)
+                pdpt (new-table!)
+                pd (new-table!)
+                pt (new-table!)]
+            (when (or (= pml4 0) (= pdpt 0) (= pd 0) (= pt 0))
+              (when (and five-level (!= pml4 0)) (memory/release! pml4))
+              (when (!= pdpt 0) (memory/release! pdpt))
+              (when (!= pd 0) (memory/release! pd))
+              (when (!= pt 0) (memory/release! pt))
+              (memory/release! address)
+              (return-from :result 0))
+            (copy-table! old-pdpt pdpt)
+            (if (= (& old-pdp 0x80) 0)
+                (copy-table! (& old-pdp paging/FRAME-MASK) pd)
+                (let [frame (& old-pdp 0x000fffffc0000000)
+                      flags (& old-pdp 0xfff000003fffffff)]
+                  (for i (range 0 512)
+                    (set-entry! pd (cast u64 i) (| (+ frame (* (cast u64 i) HUGE)) flags)))))
+            (for i (range 0 (cast i64 pages))
+              (set-entry! pt (cast u64 i)
+                (| (+ physical (* (cast u64 i) PAGE)) (| 3 (cache-flags cache false)))))
+            (set-entry! pd pd-index (| pt 3))
+            (set-entry! pdpt pdpt-index
+              (| pd (if (= (& old-pdp 0x80) 0)
+                       (& old-pdp (^ paging/FRAME-MASK 0xffffffffffffffff))
+                       (| 3 (& old-pdp 4)))))
+            (when five-level (copy-table! old-root pml4))
+            (set-entry! pml4 pml4-index
+              (| pdpt (& old-pml4 (^ paging/FRAME-MASK 0xffffffffffffffff))))
+            (when five-level
+              (set-entry! pml5 0 (| pml4 (& old-lower (^ paging/FRAME-MASK 0xffffffffffffffff)))))
+            (for i (range 0 512)
+              (paging/invalidate! (+ address (* (cast u64 i) PAGE))))
+            (store! saved (ReservedWindow :physical physical :address address :pages pages :cache cache))
+            address))))))
+
+(defn map-route [(address u64)] (-> (slice u8))
+  (block :result
+    (for i (range 0 SLOT-COUNT)
+      (let [saved (record i)]
+        (when (and (!= address 0) (= (.address saved) address))
+          (return-from :result
+            (cond (< (.slot saved) 256) "LOWER ALIAS"
+                  (< (.subslot saved) 512) "NESTED ALIAS"
+                  :else "UPPER ALIAS")))))
+    (for slot (range 0 RESERVED-WINDOWS)
+      (when (and (!= address 0) (= address (.address (reserved-window slot))))
+        (return-from :result "RESERVED RAM ALIAS")))
+    "FIRMWARE IDENTITY"))
+
+(defn failure-state [] (-> (ptr (slice u8)))
+  (primitive/alloc-static (slice u8)))
+
+(defn map-failure [] (-> (slice u8))
+  (load (failure-state)))
+
+(defn fail-map! [(reason (slice u8))] (-> u64)
+  (store! (failure-state) reason)
+  0)
+
+; Single boot CPU. Physical range must be page-aligned and owned by the
+; caller. The requested PAT type must be valid for every alias of the range.
+(defn map-window! [(physical u64) (pages u64) (memory-type u8) (nested-only bool) (writable bool)] (-> u64)
+  (block
+    :result
+      (let [prefix (& physical (- HUGE 1))
+            cache (cache-index memory-type)]
+        (when (or (>= physical PHYSICAL-LIMIT)
+                  (!= (& physical (- PAGE 1)) 0)
+                  (= pages 0)
+                  (> pages (/ (- PHYSICAL-LIMIT physical) PAGE))
+                  (> pages (/ (- SLOT-SIZE prefix) PAGE)))
+          (return-from :result (fail-map! "Radeon MMIO physical range invalid")))
+        (when (= cache 8)
+          (return-from :result (fail-map! "Radeon MMIO PAT has no uncached entry")))
+        (let [root (top-directory!)]
+          (when (= root 0)
+            (return-from :result (fail-map! "Radeon MMIO page table root unavailable")))
+          (let [whole (if nested-only (: 512 u64) (available-slot root (= (& (paging/cr4) 0x1000) 0)))
+                nested (if (and (= whole 512) (<= (+ prefix (* pages PAGE)) 0x40000000))
+                           (nested-slot root) 0)
+                slot (if (= nested 0) whole (/ nested 512))
+                subslot (if (= nested 0) (: 512 u64) (% nested 512))
+                offset (+ prefix (if (= nested 0) 0 (* subslot 0x40000000)))]
+            (when (= slot 512)
+              (return-from :result (fail-map! "Radeon MMIO no free top-level or nested slot")))
+            (for i (range 0 SLOT-COUNT)
+              (let [saved (record i)]
+                (when (= (.address saved) 0)
+                  (let [directory (new-table!)]
+                    (when (= directory 0)
+                      (return-from :result (fail-map! "Radeon MMIO page directory allocation failed")))
+                    (let [previous (get-entry root slot)]
+                      (when (!= nested 0)
+                        (copy-table! (& previous paging/FRAME-MASK) directory))
+                    (when (not (populate! directory offset physical pages cache writable))
+                      (free-mapping! directory subslot)
+                      (return-from :result (fail-map! "Radeon MMIO page table allocation failed")))
+                    (let [address (+ (if (< slot 256)
+                                         (* slot SLOT-SIZE)
+                                         (+ UPPER-BASE (* (- slot 256) SLOT-SIZE)))
+                                       offset)]
+                      (store! saved (Mapping :address address :directory directory
+                                             :slot slot :previous previous :subslot subslot))
+                      (set-entry! root slot (| directory (if (= nested 0) 3
+                        (| (& previous (^ paging/FRAME-MASK 0xffffffffffffffff)) 3))))
+                      (paging/flush!)
+                      (store! (failure-state) "")
+                      (return-from :result address)))))))))
+        (fail-map! "Radeon MMIO mapping records exhausted"))))
+
+(defn map! [(physical u64) (pages u64) (memory-type u8)] (-> u64)
+  (map-window! physical pages memory-type false true))
+
+; The caller owns a freshly allocated RAM page and stages it through its
+; existing identity mapping. Preserve its memory type in the read-only alias.
+(defn map-code-page! [(physical u64)] (-> u64)
+  (let [cache (paging/identity-cache-index physical)]
+    (if (= cache 8)
+        0
+        (map-window! physical 1 (cast u8 (>> (paging/pat) (* cache 8))) false false))))
+
+; For previously unmapped device memory. Some firmware leaves the x86
+; PAT at its reset values, which contain UC but no write-combining entry.
+(defn map-framebuffer! [(physical u64) (pages u64)] (-> u64)
+  (map! physical pages (framebuffer-cache-type (paging/pat))))
+
+(defn unmap! [(address u64)] (-> bool)
+  (block :result
+    (when (= address 0) (return-from :result false))
+    (for i (range 0 SLOT-COUNT)
+      (let [saved (record i)]
+        (when (= (.address saved) address)
+          (let [root (top-directory!)
+                slot (.slot saved)
+                directory (.directory saved)]
+            (when (or (= root 0)
+                      (!= (& (get-entry root slot) paging/FRAME-MASK) directory))
+              (return-from :result false))
+            (set-entry! root slot (.previous saved))
+            (paging/flush!)
+            (free-mapping! directory (.subslot saved))
+            (set! (.address saved) 0)
+            (return-from :result true)))))
+    false))
+
+(defn verify-slot-search! [] (-> bool)
+  (let [root (cast u64 (primitive/alloc-static (array u64 512)))]
+    (for i (range 256 512) (set-entry! root (cast u64 i) 3))
+    (let [full (and (= (available-slot root false) 512)
+                    (= (available-slot root true) 255))]
+      (set-entry! root 260 0x200)
+      (let [wrapped (= (available-slot root false) 260)]
+        (set-entry! root 470 0)
+        (and full wrapped (= (available-slot root false) 470))))))
+
+(defn verify-nested! [(physical u64)] (-> bool)
+  (block :result
+    (let [root (top-directory!)]
+      (when (= root 0) (return-from :result false))
+      (let [slot (available-slot root false)]
+        (when (= slot 512) (return-from :result false))
+        (let [original (get-entry root slot)
+              directory (new-table!)]
+          (when (= directory 0) (return-from :result false))
+          (set-entry! root slot (| directory 3))
+          (paging/flush!)
+          (let [alias (map-window! physical 1 6 true true)
+                valid (and (!= alias 0) (= (map-route alias) "NESTED ALIAS")
+                           (do
+                             (primitive/volatile-store! (cast (ptr u64) alias) (: 0xa832bc77 u64))
+                             (= (primitive/volatile-load u64 (cast (ptr u64) physical)) 0xa832bc77)))
+                removed (if (= alias 0) false (unmap! alias))
+                restored (= (get-entry root slot) (| directory 3))]
+            (when restored
+              (set-entry! root slot original)
+              (paging/flush!)
+              (memory/release! directory))
+            (and valid removed restored (not (paging/mapped? alias)))))))))
+
+(defn verify! [] (-> bool)
+  (let [physical (memory/allocate! 513 HUGE 0x100000000)]
+    (if (= physical 0)
+        false
+        (let [alias (map! physical 513 6)]
+          (if (= alias 0)
+              (do (memory/release! physical) false)
+              (let [first (cast (ptr u64) alias)
+                    last (cast (ptr u64) (+ alias HUGE))]
+                (primitive/volatile-store! first (: 0x215189ab u64))
+                (primitive/volatile-store! last (: 0xf001771b u64))
+                (let [valid
+                        (and (= (framebuffer-cache-type 0x0007040600070406) 0)
+                             (= (framebuffer-cache-type 0x0007010600070406) 1)
+                             (paging/mapped? alias)
+                             (paging/mapped? (+ alias HUGE))
+                             (not (paging/identity-mapped? alias))
+                             (= (primitive/volatile-load u64
+                                                         (cast (ptr u64)
+                                                               physical))
+                                0x215189ab)
+                             (= (primitive/volatile-load u64
+                                                         (cast (ptr u64)
+                                                               (+ physical HUGE)))
+                                0xf001771b))
+                      removed (unmap! alias)
+                      nested (and removed (verify-nested! physical))
+                      freed (and removed (memory/release! physical))]
+                  (and valid removed nested freed (verify-slot-search!) (not (paging/mapped? alias)) (not (unmap! alias))))))))))

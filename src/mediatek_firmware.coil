@@ -1,0 +1,48 @@
+(module mediatek-firmware)
+
+(export valid-image? sections section-offset section-length section-map)
+
+(const SECTION-COUNT 44)
+
+(const SECTION-TABLE 96)
+
+(const SECTION-STRIDE 64)
+
+(defn le32 [(image (slice u8)) (at i64)] (-> i64)
+  (| (cast i64 (get image at))
+     (| (<< (cast i64 (get image (+ at 1))) 8)
+        (| (<< (cast i64 (get image (+ at 2))) 16)
+           (<< (cast i64 (get image (+ at 3))) 24)))))
+
+(defn sections [(image (slice u8))] (-> i64)
+  (le32 image SECTION-COUNT))
+
+(defn section-map [(section i64)] (-> i64)
+  (+ SECTION-TABLE (* section SECTION-STRIDE)))
+
+(defn section-offset [(image (slice u8)) (section i64)] (-> i64)
+  (le32 image (+ (section-map section) 4)))
+
+(defn section-length [(image (slice u8)) (section i64)] (-> i64)
+  (le32 image (+ (section-map section) 16)))
+
+(defn valid-image? [(image (slice u8))] (-> bool)
+  (block
+    :result
+      (let [available (len image)]
+        (when (< available SECTION-TABLE) (return-from :result false))
+        (let [count (sections image)
+              end (+ SECTION-TABLE (* SECTION-STRIDE count))
+              (mut payload) false]
+          (when (or (= count 0) (> end available)) (return-from :result false))
+          (for index (range 0 count)
+            (let [entry (section-map index)
+                  start (section-offset image index)
+                  size (le32 image (+ entry 8))
+                  download (section-length image index)]
+              (when (or (> download size)
+                        (and (> size 0)
+                             (or (< start end) (> (+ start size) available))))
+                (return-from :result false))
+              (when (> download 0) (set! payload true))))
+          payload))))

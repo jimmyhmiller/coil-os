@@ -1,0 +1,307 @@
+(module amd-cp-gfx)
+(import "coil.primitive" :as primitive)
+(import "amd-discovery" :as discovery)
+(import "clock" :as clock)
+(import "amd-wait" :as amd-wait)
+
+(export Registers RingAddresses registers configure-ring! set-enabled! drain-ring! firmware-ready? firmware-state firmware-status-registers wait-ready! FirmwareState scratch-register initialize-contexts! prepare-shader-memory! verify!)
+(export graphics-control unhalt-async! publish-clear-state!)
+
+(defstruct Registers [(window (ptr u32)) (words u64) (cp u64) (grbm u64)])
+
+(defstruct RingAddresses
+  [(ring u64) (bytes u32) (consumer u64) (producer u64) (doorbell (Option u32))])
+
+(defn registers [(window (ptr u32)) (words u64) (table (slice u8))]
+  (-> (Option Registers))
+  (block :result
+    (let [ip (match (discovery/find-ip table 0 11 0)
+               (None [] (return-from :result (None)))
+               (Some [found] found))]
+      (when (not (and (= (.major ip) 11) (= (.minor ip) 5) (= (.revision ip) 1)))
+        (return-from :result (None)))
+      (match (discovery/register-base ip 0)
+        (None [] (None))
+        (Some [cp]
+          (match (discovery/register-base ip 1)
+            (None [] (None))
+            (Some [grbm]
+              (if (and (> words 0x1f40) (< cp (- words 0x1f40))
+                       (< grbm (- words 0x900)))
+                  (Some (Registers :window window :words words :cp cp :grbm grbm))
+                  (None)))))))))
+
+(defn write! [(r Registers) (reg u64) (value u32)] (-> void)
+  (primitive/volatile-store! (index (.window r) (cast i64 reg)) value))
+
+(defn read [(r Registers) (reg u64)] (-> u32)
+  (primitive/volatile-load u32 (index (.window r) (cast i64 reg))))
+
+(defn graphics-control [(r Registers)] (-> u32)
+  (read r (+ (.grbm r) 0x803)))
+
+; Async bring-up starts the processors before the scheduler binds the
+; graphics queue. Queue tests, rather than global CP_STAT, prove progress.
+(defn unhalt-async! [(r Registers)] (-> bool)
+  (let [mec (+ (.grbm r) 0x802)
+        gfx (+ (.grbm r) 0x803)
+        compute (read r mec)
+        graphics (read r gfx)]
+    (if (or (= compute 0xffffffff) (= graphics 0xffffffff))
+        false
+        (do
+          (write! r mec (& compute 0xbfffffff))
+          (write! r gfx (& graphics 0xebffffff))
+          (and (= (& (read r mec) 0x40000000) 0)
+               (= (& (read r gfx) 0x14000000) 0))))))
+
+(defn write-address! [(r Registers) (reg u64) (gpu u64)] (-> void)
+  (write! r reg (cast u32 gpu))
+  (write! r (+ reg 1) (cast u32 (>> gpu 32))))
+
+(defn publish-clear-state! [(r Registers) (address u64) (count u32)] (-> bool)
+  (let [grbm (.grbm r)
+        lo (+ grbm 0x987)
+        size (+ grbm 0x989)
+        control (+ grbm 0x4c80)]
+    (if (or (>= control (.words r)) (= address 0) (!= (& address 3) 0)
+            (= count 0) (> count 1024))
+        false
+        (let [before (read r control)]
+          (if (= before 0xffffffff)
+              false
+              (do
+                (write! r (+ lo 1) (cast u32 (>> address 32)))
+                (write! r lo (cast u32 address))
+                (write! r size count)
+                (write! r control (| before 3))
+                (= (read r size) count)))))))
+
+(defn log2 [(value u32)] (-> u32)
+  (let [(mut remaining) value (mut result) (: 0 u32)]
+    (while (> remaining 1)
+      (set! remaining (>> remaining 1))
+      (set! result (+ result 1)))
+    result))
+
+; Linux gfx_v11_0_cp_gfx_resume, pipe 0 with a single legacy graphics
+; command queue. The owner must stop all GPU queues before configuration.
+(defn configure-ring! [(r Registers) (addresses RingAddresses)] (-> bool)
+  (block :result
+    (let [cp (.cp r)
+          grbm (.grbm r)
+          ring (.ring addresses)
+          bytes (.bytes addresses)
+          consumer (.consumer addresses)
+          producer (.producer addresses)
+          doorbell (match (.doorbell addresses)
+                     (None [] (: 0 u32))
+                     (Some [index] index))
+          words (.words r)]
+      (when (or (<= words 0x1f40) (>= cp (- words 0x1f40))
+                (>= grbm (- words 0x900))
+                (= ring 0) (>= ring 0x1000000000000) (!= (& ring 255) 0)
+                (< bytes 2048) (> bytes 0x200000) (!= (& bytes (- bytes 1)) 0)
+                (> (cast u64 bytes) (- 0x1000000000000 ring))
+                (= consumer 0) (>= consumer 0x1000000000000) (!= (& consumer 3) 0)
+                (= producer 0) (>= producer 0x1000000000000) (!= (& producer 7) 0)
+                (> doorbell 1022) (!= (& doorbell 1) 0)
+                (!= (& (read r (+ grbm 0x803)) 0x14000000) 0x14000000)
+                (!= (read r (+ cp 0xf40)) 0))
+        (return-from :result false))
+      (let [selection (+ grbm 0x900)
+            previous (read r selection)
+            size (log2 (/ bytes 8))
+            control (| size (<< (- size 2) 8))
+            base (>> ring 8)]
+        (write! r selection (& previous 0xfffffffc))
+        (when (!= (read r (+ cp 0x1f40)) 0)
+          (write! r selection previous)
+          (return-from :result false))
+        (write! r (+ cp 0xf61) 0)
+        (write! r (+ cp 0x1df1) 0)
+        (write! r (+ cp 0x1de1) control)
+        ; An inactive firmware ring can still have a stale read pointer.
+        ; Reset it while the pipe is halted, before binding new storage.
+        (let [rptr (+ cp 0xf60)]
+          (when (!= (read r rptr) 0)
+            (write! r (+ cp 0x1de1) (| control 0x80000000))
+            (write! r rptr 0)
+            (write! r (+ cp 0x1de1) control)
+            (when (!= (read r rptr) 0)
+              (write! r selection previous)
+              (return-from :result false))))
+        (write-address! r (+ cp 0x1df4) 0)
+        (write-address! r (+ cp 0x1de3) consumer)
+        (write-address! r (+ cp 0x1e8b) producer)
+        (clock/delay-us! 1000)
+        (write! r (+ cp 0x1de1) control)
+        (write! r (+ cp 0x1de0) (cast u32 base))
+        (write! r (+ cp 0x1e51) (cast u32 (>> base 32)))
+        (let [reg (+ cp 0x1e8d)
+              offset (<< doorbell 2)]
+          (match (.doorbell addresses)
+            (None [] (write! r reg (& (read r reg) 0xbfffffff)))
+            (Some [_] (write! r reg (| (& (read r reg) 0xb0000003) (| 0x40000000 offset)))))
+          (write! r (+ cp 0x1dfa) offset)
+          (write! r (+ cp 0x1dfb) 0x0ffc))
+        (write! r (+ cp 0x1f40) 1)
+        true))))
+
+; This mirrors the Linux ME/PFP halt bits and CP_STAT idle check.
+(defn set-enabled! [(r Registers) (enable bool) (timeout-us u32)] (-> bool)
+  (block :result
+    (let [words (.words r) grbm (.grbm r) cp (.cp r)]
+      (when (or (<= words 0xf40) (>= cp (- words 0xf40))
+                (>= grbm (- words 0x803)) (= timeout-us 0))
+        (return-from :result false))
+      (let [reg (+ grbm 0x803)
+            previous (read r reg)
+            halt-mask (: 0x14000000 u32)
+            expected (if enable (: 0 u32) halt-mask)
+            end (clock/deadline-us timeout-us)]
+        (when (= previous 0xffffffff) (return-from :result false))
+        (write! r reg (| (& previous (^ halt-mask 0xffffffff)) expected))
+        (while true
+          (let [observed (read r reg)]
+            (when (and (!= observed 0xffffffff) (= (& observed halt-mask) expected)
+                       (= (read r (+ cp 0xf40)) 0))
+              (return-from :result true)))
+          (when (clock/expired? end) (break))
+          (amd-wait/service!)
+          (clock/delay-us! 1))))
+    false))
+
+(defsum FirmwareState (Ready) (Absent) (Busy) (Unreadable))
+
+(defn ring-at-producer? [(rptr u32) (producer u64) (capacity u32)] (-> bool)
+  (let [mask (- capacity 1)]
+    (and (!= rptr 0xffffffff) (>= capacity 512) (<= capacity 0x80000)
+         (= (& capacity mask) 0)
+         (= (& rptr mask) (& (cast u32 producer) mask)))))
+
+(defn drain-ring! [(r Registers) (producer u64) (capacity u32) (timeout-us u32)] (-> bool)
+  (block :result
+    (let [rptr (+ (.cp r) 0xf60)
+          end (clock/deadline-us timeout-us)]
+      (when (or (>= rptr (.words r)) (= timeout-us 0)) (return-from :result false))
+      (while true
+        (when (ring-at-producer? (read r rptr) producer capacity)
+          (return-from :result true))
+        (when (clock/expired? end) (break))
+        (amd-wait/service!)
+        (clock/delay-us! 1)))
+    false))
+
+(defn classify-firmware [(flags u32) (status u32)] (-> FirmwareState)
+  (cond (or (= flags 0xffffffff) (= status 0xffffffff)) (Unreadable)
+        (!= status 0) (Busy)
+        (= (& flags 0x80000000) 0) (Absent)
+        :else (Ready)))
+
+(defstruct FirmwareStatus [(rlc u32) (cp-status u32) (rlc-control u32)])
+
+(defn firmware-status-registers [(r Registers)] (-> FirmwareStatus)
+  (let [words (.words r) gc (.grbm r) cp (.cp r)]
+    (if (and (> words 0x4e7e) (< gc (- words 0x4e7e)) (< cp (- words 0xf40)))
+        (FirmwareStatus :rlc (read r (+ gc 0x4e7e)) :cp-status (read r (+ cp 0xf40))
+                        :rlc-control (read r (+ gc 0x4c00)))
+        (FirmwareStatus :rlc 0xffffffff :cp-status 0xffffffff :rlc-control 0xffffffff))))
+
+(defn firmware-state [(r Registers)] (-> FirmwareState)
+  (let [status (firmware-status-registers r)]
+    (classify-firmware (.rlc status) (.cp-status status))))
+
+(defn wait-ready! [(r Registers) (milliseconds u64)] (-> FirmwareState)
+  (block :result
+    (let [end (clock/deadline milliseconds)]
+      (while (not (clock/expired? end))
+        (match (firmware-state r)
+          (Ready [] (return-from :result (Ready)))
+          (_ (do)))
+        (amd-wait/service!)
+        (clock/delay-us! 10)))
+    (firmware-state r)))
+
+(defn firmware-ready? [(r Registers)] (-> bool)
+  (match (firmware-state r)
+    (Ready [] true)
+    (_ false)))
+
+(defn scratch-register [(r Registers)] (-> u32)
+  (let [offset (+ (.grbm r) 0x2040)]
+    (if (or (>= offset (.words r)) (< offset 0xc000) (>= offset 0x100000000))
+        0
+        (cast u32 offset))))
+
+(defn initialize-contexts! [(r Registers)] (-> void)
+  (write! r (+ (.cp r) 0x1e4e) 7)
+  (write! r (+ (.cp r) 0x1deb) 1))
+
+(defn prepare-shader-memory! [(r Registers)] (-> bool)
+  (let [grbm (.grbm r)
+        tcp (+ grbm 0x19a2)
+        debug (+ (.cp r) 0x1e1f)
+        select (+ grbm 0x900)]
+    (if (or (>= tcp (.words r)) (>= debug (.words r)))
+        false
+        (let [current (read r tcp)
+              debug-value (read r debug)
+              selector (read r select)]
+          (if (or (= current 0xffffffff) (= debug-value 0xffffffff) (= selector 0xffffffff))
+              false
+              (do
+                ; Linux GFX11 defaults for VMID0, pipe 0. Preserve reserved bits.
+                (write! r select (& selector 0xffffc000))
+                (write! r (+ grbm 0x9e4) 0xc00c)
+                (write! r tcp (| current 0x20000000))
+                ; Linux keeps the graphics CP responsive on a UTCL1 fault.
+                (write! r debug (| debug-value 0x8000))
+                true))))))
+
+(defn verify! [] (-> bool)
+  (let [mmio (cast (ptr u32) (primitive/alloc-static (array u32 8192)))
+        r (Registers :window mmio :words 8192 :cp 0 :grbm 0)
+        a (RingAddresses :ring 0x123456000 :bytes 4096 :consumer 0x100004008
+                         :producer 0x100004010 :doorbell (Some (: 32 u32)))]
+    (write! r 0x1f40 0)
+    (write! r 0xf60 128)
+    (write! r 0x1e8d 0)
+    (write! r 0x900 0x23ff)
+    (write! r 0x19a2 1)
+    (write! r 0x1e1f 2)
+    (write! r 0x803 7)
+    (and (match (classify-firmware 0x80000000 0) (Ready [] true) (_ false))
+         (match (classify-firmware 0x80000000 1) (Busy [] true) (_ false))
+         (match (classify-firmware 0 0) (Absent [] true) (_ false))
+         (match (classify-firmware 0 1) (Busy [] true) (_ false))
+         (match (classify-firmware 0xffffffff 0) (Unreadable [] true) (_ false))
+         (not (configure-ring! r a))
+         (set-enabled! r false 2)
+         (= (read r 0x803) 0x14000007)
+         (prepare-shader-memory! r)
+         (= (read r 0x900) 0)
+         (= (read r 0x9e4) 0xc00c)
+         (= (read r 0x19a2) 0x20000001)
+         (= (read r 0x1e1f) 0x8002)
+         (configure-ring! r a)
+         (= (read r 0xf60) 0)
+         (ring-at-producer? 256 8448 8192)
+         (not (ring-at-producer? 255 8448 8192))
+         (not (ring-at-producer? 0xffffffff 8191 8192))
+         (= (read r 0x1de1) 0x709)
+         (= (read r 0x1de0) 0x1234560)
+         (= (read r 0x1e51) 0)
+         (= (read r 0x1de3) 0x4008)
+         (= (read r 0x1de4) 1)
+         (= (read r 0x1e8b) 0x4010)
+         (= (read r 0x1e8c) 1)
+         (= (read r 0x1e8d) 0x40000080)
+         (= (read r 0x1f40) 1)
+         (= (read r 0x900) 0)
+         (not (configure-ring! r a))
+         (set-enabled! r true 2)
+         (= (read r 0x803) 7)
+         (do
+           (write! r 0xf40 1)
+           (not (set-enabled! r false 10))))))

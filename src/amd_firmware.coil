@@ -1,0 +1,160 @@
+(module amd-firmware)
+
+(export valid? sdma-part payload mec-part mes-part mes-entry imu-part rlc-part toc-payload valid-gfx1151-file?)
+
+; Common microcode header from Linux AMDGPU. Every field is little endian.
+(defn le [(bytes (slice u8)) (offset i64) (length i64)] (-> i64)
+  (let [(mut result) 0]
+    (for i (range 0 length)
+      (set! result (| result (<< (cast i64 (get bytes (+ offset i))) (* i 8)))))
+    result))
+
+(defn valid-header? [(bytes (slice u8)) (header-major i64) (ip-major i64)] (-> bool)
+  (and (>= (len bytes) 32)
+       (= (le bytes 0 4) (len bytes))
+       (= (le bytes 8 2) header-major)
+       (= (le bytes 12 2) ip-major)
+       (let [header (le bytes 4 4)
+             length (le bytes 20 4)
+             offset (le bytes 24 4)]
+         (and (>= header 32)
+              (>= offset header)
+              (> length 0)
+              (= (& offset 3) 0)
+              (= (& length 3) 0)
+              (<= (+ offset length) (len bytes))))))
+
+(defn valid? [(bytes (slice u8)) (header-major i64)] (-> bool)
+  (valid-header? bytes header-major 11))
+
+(defn sdma-part [(bytes (slice u8)) (control bool)] (-> (Option (slice u8)))
+  (if (not (and (valid-header? bytes 2 6) (= (le bytes 10 2) 0)
+                (>= (le bytes 4 4) 64)))
+      (None)
+      (let [start (le bytes 24 4)
+            ctx-size (le bytes 36 4)
+            ctl-start (le bytes 48 4)
+            ctl-size (le bytes 52 4)]
+        (if (or (= ctx-size 0) (= ctl-size 0)
+                (!= (& (| (| ctx-size ctl-size) ctl-start) 3) 0)
+                (!= ctl-start (+ start ctx-size))
+                (!= (+ ctx-size ctl-size) (le bytes 20 4)))
+            (None)
+            (if control
+                (Some (slice::new (index (slice::data bytes) ctl-start) ctl-size))
+                (Some (slice::new (index (slice::data bytes) start) ctx-size)))))))
+
+(defn payload [(bytes (slice u8)) (header-major i64)] (-> (slice u8))
+  (if (valid? bytes header-major)
+      (slice::new (index (slice::data bytes) (le bytes 24 4)) (le bytes 20 4))
+      (zeroed (slice u8))))
+
+; PSP receives the GFX11 MEC instructions and jump table as separate
+; GFX_FW_TYPE_CP_MEC and GFX_FW_TYPE_CP_MEC_ME1 packets.
+(defn mec-part [(bytes (slice u8)) (jump-table bool)] (-> (Option (slice u8)))
+  (if (not (and (valid? bytes 1) (>= (le bytes 4 4) 44) (= (le bytes 10 2) 0)))
+      (None)
+      (let [microcode (payload bytes 1)
+            offset (* (le bytes 36 4) 4)
+            count (* (le bytes 40 4) 4)]
+        (if (or (= offset 0) (= count 0) (!= (+ offset count) (len microcode)))
+            (None)
+            (if jump-table
+                (Some (slice::new (index (slice::data microcode) offset) count))
+                (Some (slice::new (slice::data microcode) offset)))))))
+
+; Linux's RLC v2.3 header contains the RLCG instructions and optional
+; independent restore lists, RLC IRAM, DRAM and RLC P/V programs.
+(defn rlc-part [(bytes (slice u8)) (kind u32)] (-> (Option (slice u8)))
+  (if (not (and (valid? bytes 2) (>= (le bytes 4 4) 204) (= (le bytes 10 2) 3)))
+      (None)
+      (if (= kind 8)
+          (Some (payload bytes 2))
+          (let [field
+                  (case kind 22 116 20 132 21 148 26 156 48 164 25 180 7 196 0)]
+            (if (= field 0)
+                (None)
+                (let [size (le bytes field 4)
+                      offset (le bytes (+ field 4) 4)]
+                  (cond (= size 0) (Some (zeroed (slice u8)))
+                        (or (!= (& (| size offset) 3) 0)
+                            (< offset (+ (le bytes 24 4) (le bytes 20 4)))
+                            (> (+ offset size) (len bytes))) (None)
+                        :else
+                          (Some (slice::new (index (slice::data bytes) offset) size)))))))))
+
+(defn imu-part [(bytes (slice u8)) (data bool)] (-> (Option (slice u8)))
+  (if (not (and (valid? bytes 1) (>= (le bytes 4 4) 48) (= (le bytes 10 2) 0)))
+      (None)
+      (let [microcode (payload bytes 1)
+            instructions (le bytes 32 4)
+            instruction-offset (le bytes 36 4)
+            size (le bytes 40 4)
+            data-offset (le bytes 44 4)]
+        (if (or (= instructions 0) (= size 0)
+                (!= (& (| instructions size) 3) 0)
+                (!= instruction-offset 0) (!= data-offset instructions)
+                (!= (+ instructions size) (len microcode)))
+            (None)
+            (if data
+                (Some (slice::new (index (slice::data microcode) data-offset) size))
+                (Some (slice::new (slice::data microcode) instructions)))))))
+
+(defn mes-part [(bytes (slice u8)) (data bool)] (-> (Option (slice u8)))
+  (if (not (and (valid? bytes 1) (>= (le bytes 4 4) 72) (= (le bytes 10 2) 0)))
+      (None)
+      (let [begin (le bytes 24 4)
+            instructions (le bytes 36 4)
+            instruction-offset (le bytes 40 4)
+            size (le bytes 48 4)
+            data-offset (le bytes 52 4)]
+        (if (or (= instructions 0) (= size 0)
+                (!= (& (| instructions size) 3) 0)
+                (!= instruction-offset begin) (!= data-offset (+ begin instructions))
+                (!= (+ instructions size) (le bytes 20 4)))
+            (None)
+            (if data
+                (Some (slice::new (index (slice::data bytes) data-offset) size))
+                (Some (slice::new (index (slice::data bytes) instruction-offset) instructions)))))))
+
+(defn mes-entry [(bytes (slice u8))] (-> u64)
+  (match (mes-part bytes false)
+    (Some [_]
+      (let [entry (| (cast u64 (le bytes 56 4)) (<< (cast u64 (le bytes 60 4)) 32))]
+        (if (= (& entry 3) 0) entry 0)))
+    (None [] 0)))
+
+(defn valid-gfx1151-file? [(name (slice u8)) (bytes (slice u8))] (-> bool)
+  (cond (= name "mec")
+          ; The instruction result also validates the adjacent jump table.
+          (match (mec-part bytes false)
+            (Some [_] true)
+            (None [] false))
+        (or (= name "mes_2") (= name "mes1"))
+          (match (mes-part bytes false)
+            (Some [_] true)
+            (None [] false))
+        (= name "imu")
+          (match (imu-part bytes false)
+            (Some [_] true)
+            (None [] false))
+        (= name "rlc")
+          (block :result
+            (for kind (: [22 20 21 26 48 25 7 8] (slice u32))
+              (match (rlc-part bytes kind)
+                (Some [_] (do))
+                (None [] (return-from :result false))))
+            true)
+        (or (= name "pfp") (= name "me")) (valid? bytes 1)
+        :else false))
+
+(defn toc-payload [(bytes (slice u8))] (-> (slice u8))
+  (if (and (>= (len bytes) 68) (= (le bytes 0 4) (len bytes))
+           (= (le bytes 8 4) 1) (= (le bytes 12 4) 13)
+           (>= (le bytes 4 4) 68))
+      (let [size (le bytes 20 4) offset (le bytes 24 4)]
+        (if (and (> size 0) (= (& (| size offset) 3) 0)
+                 (>= offset (le bytes 4 4)) (<= (+ offset size) (len bytes)))
+            (slice::new (index (slice::data bytes) offset) size)
+            (zeroed (slice u8))))
+      (zeroed (slice u8))))

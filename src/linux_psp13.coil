@@ -1,0 +1,435 @@
+(module linux-psp13)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as primitive)
+(import "linux-gfx11" :as gfx)
+(import "amd-vram" :as vram)
+(import "amd-gart" :as gart)
+(import "amd-vm-hub" :as hub)
+
+(export create-ring! stop-ring! setup-tmr-command! boot-tmr-command! load-firmware-command! load-toc-command! autoload-command! returned-tmr-size
+        ring-frame! publish-frame! wait-fence! CommandQueue Completion
+        queue-command! reap-command! verify!)
+
+(extern create-ring!
+        :cc
+        (cc/NativeCc/C)
+        :as
+        "coil_linux_psp13_ring_create"
+        [(ptr u8) (ptr gfx/RingIo) u32 u64 u32 u32]
+        (-> i32))
+
+(extern stop-ring!
+        :cc
+        (cc/NativeCc/C)
+        :as
+        "coil_linux_psp13_ring_stop"
+        [(ptr u8) (ptr gfx/RingIo) u32 u32]
+        (-> i32))
+
+(defn initialize-command! [(out (ptr u32)) (id u32)] (-> void)
+  (for i (range 0 256) (store! (index out i) (: 0 u32)))
+  (store! (index out 0) (: 1024 u32))
+  (store! (index out 1) (: 1 u32))
+  (store! (index out 2) id))
+
+; Physical-function setup with a driver-allocated VRAM buffer. Linux passes
+; both the GPU memory-controller address and the corresponding physical address.
+(defn setup-tmr-command! [(out (ptr u32)) (words i64) (gpu-address u64)
+                          (physical-address u64) (size u32)] (-> bool)
+  (let [last-offset (cast u64 size)]
+    (if (or (< words 256)
+            (= size 0)
+            (= gpu-address 0)
+            (!= (& (| gpu-address (| physical-address last-offset)) 4095) 0)
+            (> gpu-address (- 0xffffffffffffffff last-offset))
+            (> physical-address (- 0xffffffffffffffff last-offset)))
+        false
+        (do
+          (initialize-command! out 5)
+          (store! (index out 7) (cast u32 gpu-address))
+          (store! (index out 8) (cast u32 (>> gpu-address 32)))
+          (store! (index out 9) size)
+          (store! (index out 10) (: 2 u32))
+          (store! (index out 11) (cast u32 physical-address))
+          (store! (index out 12) (cast u32 (>> physical-address 32)))
+          true))))
+
+; PSP 13.0.14/15 use the boot-time TMR. Linux sends SETUP_TMR with
+; zero buffer fields and the two-address ABI flag when there is no TMR BO.
+(defn boot-tmr-command! [(out (ptr u32)) (words i64)] (-> bool)
+  (if (< words 256)
+      false
+      (do
+        (initialize-command! out 5)
+        (store! (index out 10) (: 2 u32))
+        true)))
+
+; Linux v7.0 psp_gfx_if.h, GFX_CMD_ID_LOAD_IP_FW. These addresses
+; are GPU-visible addresses supplied by the caller, never CPU pointers.
+(defn load-firmware-command! [(out (ptr u32))
+                              (words i64)
+                              (address u64)
+                              (size u32)
+                              (kind u32)] (-> bool)
+  (if (or (< words 256)
+          (= address 0)
+          (!= (& address 4095) 0)
+          (= size 0)
+          (= kind 0)
+          (> kind 129)
+          (> address (- 0xffffffffffffffff (cast u64 size))))
+      false
+      (do
+        (initialize-command! out 6)
+        (store! (index out 7) (cast u32 address))
+        (store! (index out 8) (cast u32 (>> address 32)))
+        (store! (index out 9) size)
+        (store! (index out 10) kind)
+        true)))
+
+(defn load-toc-command! [(out (ptr u32)) (words i64) (address u64) (size u32)]
+  (-> bool)
+  (if (or (< words 256) (= address 0) (!= (& address 4095) 0)
+          (= size 0) (> address (- 0xffffffffffffffff (cast u64 size))))
+      false
+      (do
+        (initialize-command! out 0x20)
+        (store! (index out 7) (cast u32 address))
+        (store! (index out 8) (cast u32 (>> address 32)))
+        (store! (index out 9) size)
+        true)))
+
+(defn autoload-command! [(out (ptr u32))] (-> void)
+  (initialize-command! out 0x21))
+
+; Kernel GPCOM frame: command buffer, fence address/value, and zero VMID
+; and reserved fields. The caller publishes the resulting frame to PSP.
+(defn ring-frame! [(out (ptr u32))
+                   (words i64)
+                   (command u64)
+                   (fence u64)
+                   (sequence u32)] (-> bool)
+  (if (or (< words 16)
+          (= command 0)
+          (!= (& command 4095) 0)
+          (= fence 0)
+          (!= (& fence 3) 0)
+          (= sequence 0))
+      false
+      (do
+        (for i (range 0 16) (store! (index out i) (: 0 u32)))
+        (store! (index out 0) (cast u32 command))
+        (store! (index out 1) (cast u32 (>> command 32)))
+        (store! (index out 3) (cast u32 fence))
+        (store! (index out 4) (cast u32 (>> fence 32)))
+        (store! (index out 5) sequence)
+        true)))
+
+; Linux PSP13 native kernel ring write pointer is measured in dwords.
+; Serialize submissions and wait for the preceding fence before reusing a slot.
+(defn publish-frame! [(context (ptr u8)) (io (ptr gfx/RingIo))
+                      (flush (fnptr (cc/NativeCc/C) [(ptr u8)] void))
+                      (mp0 u32) (ring (ptr u32)) (words i64)
+                      (command u64) (fence u64) (sequence u32)] (-> bool)
+  (if (or (!= words 1024) (> mp0 0xffffff7c))
+      false
+      (let [register (+ mp0 0x83)
+            offset (call-ptr (.read io) context register)]
+        (if (or (> offset 1024) (!= (& offset 15) 0))
+            false
+            (let [slot (& offset 1023)]
+              (and (ring-frame! (index ring (cast i64 slot)) 16 command fence sequence)
+                   (do
+                     (call-ptr flush context)
+                     (call-ptr (.write io) context register (& (+ slot 16) 1023))
+                     true)))))))
+
+; Linux invalidates HDP before reading a GPU-written fence. Callers must
+; retain all in-flight ring, command and fence memory after timeout.
+(defn wait-fence! [(context (ptr u8)) (io (ptr gfx/RingIo))
+                   (invalidate (fnptr (cc/NativeCc/C) [(ptr u8)] void))
+                   (fence (ptr u32)) (sequence u32) (attempts i64)] (-> bool)
+  (block :result
+    (when (= sequence 0) (return-from :result false))
+    (for i (range 0 attempts)
+      (call-ptr invalidate context)
+      (when (= (primitive/volatile-load u32 fence) sequence)
+        (return-from :result true))
+      (when (< (+ i 1) attempts)
+        (call-ptr (.delay io) context 60)))
+    false))
+
+(defstruct CommandQueue
+  [(ring (ptr u32)) (command (ptr u32)) (fence (ptr u32))
+   (command-gpu u64) (fence-gpu u64) (sequence u32) (in-flight bool)])
+
+(defsum Completion (Invalid) (Pending) (Complete [(status u32)]))
+
+; Only one command owns the PSP buffer at a time. After a timeout the
+; buffer and its addresses must remain valid until reap or ring shutdown.
+(defn queue-command! [(queue (ptr CommandQueue)) (context (ptr u8))
+                       (io (ptr gfx/RingIo)) (mp0 u32)
+                       (flush (fnptr (cc/NativeCc/C) [(ptr u8)] void))
+                       (request (slice u32))] (-> bool)
+  (if (or (.in-flight queue) (!= (len request) 256)
+          (!= (get request 0) 1024) (!= (get request 1) 1))
+      false
+      (let [next (+ (.sequence queue) 1)
+            sequence (if (= next 0) 1 next)]
+        (for i (range 0 256)
+          (primitive/volatile-store! (index (.command queue) i) (get request i)))
+        (primitive/volatile-store! (.fence queue) (: 0 u32))
+        (and (publish-frame! context io flush mp0 (.ring queue) 1024
+                             (.command-gpu queue) (.fence-gpu queue) sequence)
+             (do
+               (set! (.sequence queue) sequence)
+               (set! (.in-flight queue) true)
+               true)))))
+
+(defn reap-command! [(queue (ptr CommandQueue)) (context (ptr u8)) (io (ptr gfx/RingIo))
+                      (invalidate (fnptr (cc/NativeCc/C) [(ptr u8)] void))
+                      (attempts i64)] (-> Completion)
+  (cond (not (.in-flight queue)) (Invalid)
+        (not (wait-fence! context io invalidate (.fence queue) (.sequence queue) attempts))
+          (Pending)
+        :else
+          (do
+            (call-ptr invalidate context)
+            (let [status (primitive/volatile-load u32 (index (.command queue) 216))]
+              (set! (.in-flight queue) false)
+              (Complete status)))))
+
+(defn returned-tmr-size [(queue (ptr CommandQueue))] (-> u32)
+  (primitive/volatile-load u32 (index (.command queue) 220)))
+
+(defn verify-packets! [] (-> bool)
+  (let [(mut command) (zeroed (array u32 256))
+        (mut frame) (zeroed (array u32 16))
+        cmd (cast (ptr u32) (mut command))
+        rb (cast (ptr u32) (mut frame))]
+    (store! (index cmd 216) (: 0xffffffff u32))
+    (store! (index rb 8) (: 0xffffffff u32))
+    (and (not (load-firmware-command! cmd 255 0x123456000 8192 2))
+         (= (load (index cmd 216)) 0xffffffff)
+         (load-firmware-command! cmd 256 0x123456000 8192 2)
+         (= (load (index cmd 0)) 1024)
+         (= (load (index cmd 1)) 1)
+         (= (load (index cmd 2)) 6)
+         (= (load (index cmd 7)) 0x23456000)
+         (= (load (index cmd 8)) 1)
+         (= (load (index cmd 9)) 8192)
+         (= (load (index cmd 10)) 2)
+         (= (load (index cmd 216)) 0)
+         (not (setup-tmr-command! cmd 256 0x123456000 0x872340001 0x400000))
+         (= (load (index cmd 2)) 6)
+         (setup-tmr-command! cmd 256 0x120000000 0x840000000 0x400000)
+         (= (load (index cmd 0)) 1024)
+         (= (load (index cmd 1)) 1)
+         (= (load (index cmd 2)) 5)
+         (= (load (index cmd 7)) 0x20000000)
+         (= (load (index cmd 8)) 1)
+         (= (load (index cmd 9)) 0x400000)
+         (= (load (index cmd 10)) 2)
+         (= (load (index cmd 11)) 0x40000000)
+         (= (load (index cmd 12)) 8)
+         (not (boot-tmr-command! cmd 255))
+         (boot-tmr-command! cmd 256)
+         (= (load (index cmd 2)) 5)
+         (= (load (index cmd 7)) 0)
+         (= (load (index cmd 9)) 0)
+         (= (load (index cmd 10)) 2)
+         (= (load (index cmd 12)) 0)
+         (not (load-toc-command! cmd 256 0x123456001 2304))
+         (= (load (index cmd 2)) 5)
+         (load-toc-command! cmd 256 0x123456000 2304)
+         (= (load (index cmd 2)) 0x20)
+         (= (load (index cmd 7)) 0x23456000)
+         (= (load (index cmd 8)) 1)
+         (= (load (index cmd 9)) 2304)
+         (do (autoload-command! cmd) true)
+         (= (load (index cmd 2)) 0x21)
+         (= (load (index cmd 7)) 0)
+         (= (load (index cmd 9)) 0)
+         (not (ring-frame! rb 16 0x76543001 0x455550004 11))
+         (= (load (index rb 8)) 0xffffffff)
+         (ring-frame! rb 16 0x276543000 0x455550004 11)
+         (= (load (index rb 0)) 0x76543000)
+         (= (load (index rb 1)) 2)
+         (= (load (index rb 2)) 0)
+         (= (load (index rb 3)) 0x55550004)
+         (= (load (index rb 4)) 4)
+         (= (load (index rb 5)) 11)
+         (= (load (index rb 8)) 0))))
+
+(defstruct Fixture
+  [(position u32) (mode u32) (message u32) (elapsed u32) (valid bool)])
+
+(defn read-test :cc (cc/NativeCc/C) [(context (ptr u8)) (reg u32)] (-> u32)
+  (let [state (cast (ptr Fixture) context)]
+    (when (!= reg 0x1080) (set! (.valid state) false))
+    (.message state)))
+
+(defn write-test! :cc (cc/NativeCc/C) [(context (ptr u8)) (reg u32) (value u32)]
+  (-> void)
+  (let [state (cast (ptr Fixture) context)
+        step (.position state)
+        expected-reg (case step 0 0x1085 1 0x1086 2 0x1087 0x1080)
+        expected-value (case step 0 0x23456000 1 1 2 4096 3 0x20000 0x30000)]
+    (when (or (!= reg (cast u32 expected-reg))
+              (!= value (cast u32 expected-value)))
+      (set! (.valid state) false))
+    (set! (.position state) (+ step 1))
+    (when (= reg 0x1080) (set! (.message state) 0))))
+
+(defn delay-test! :cc (cc/NativeCc/C) [(context (ptr u8)) (us u32)] (-> void)
+  (let [state (cast (ptr Fixture) context)]
+    (set! (.elapsed state) (+ (.elapsed state) us))
+    (when (= us 20000)
+      (cond (= (.mode state) 0) (set! (.message state) 0x80000000)
+            (= (.mode state) 1) (set! (.message state) 0x80000006)))))
+
+(defn submit-unused :cc (cc/NativeCc/C) [(context (ptr u8))
+                                (packet (ptr u32))
+                                (size u32)] (-> bool)
+  false)
+
+(defstruct PublishFixture
+  [(offset u32) (flushed bool) (published bool) (ring (ptr u32))])
+
+(defn read-wptr :cc (cc/NativeCc/C) [(context (ptr u8)) (register u32)] (-> u32)
+  (if (= register 0x1083) (.offset (cast (ptr PublishFixture) context)) 0xffffffff))
+
+(defn flush-ring! :cc (cc/NativeCc/C) [(context (ptr u8))] (-> void)
+  (let [state (cast (ptr PublishFixture) context)]
+    (set! (.flushed state)
+          (and (= (load (index (.ring state) 1008)) 0x23456000)
+               (= (load (index (.ring state) 1013)) 7)))))
+
+(defn write-wptr! :cc (cc/NativeCc/C) [(context (ptr u8)) (register u32) (value u32)] (-> void)
+  (let [state (cast (ptr PublishFixture) context)]
+    (set! (.published state) (and (.flushed state) (= register 0x1083) (= value 0)))))
+
+(defn verify-publish! [] (-> bool)
+  (let [(mut memory) (zeroed (array u32 1024))
+        ring (cast (ptr u32) (mut memory))
+        (mut state) (PublishFixture :offset 1010 :flushed false :published false :ring ring)
+        context (cast (ptr u8) (mut state))
+        (mut io) (gfx/RingIo :read (fnptr-of read-wptr) :write (fnptr-of write-wptr!)
+                             :submit (fnptr-of submit-unused) :delay (fnptr-of delay-test!))]
+    (and (not (publish-frame! context (mut io) (fnptr-of flush-ring!) 0x1000 ring
+                              1024 0x123456000 0x200004 7))
+         (not (.flushed state))
+         (do
+           (set! (.offset state) 1008)
+           (publish-frame! context (mut io) (fnptr-of flush-ring!) 0x1000 ring
+                           1024 0x123456000 0x200004 7))
+         (.published state))))
+
+(defstruct FenceFixture [(invalidations i64) (sleeps i64) (fence u32)])
+
+(defn invalidate-fence! :cc (cc/NativeCc/C) [(context (ptr u8))] (-> void)
+  (let [state (cast (ptr FenceFixture) context)]
+    (set! (.invalidations state) (+ (.invalidations state) 1))
+    (when (= (.invalidations state) 3)
+      (primitive/volatile-store! (field state fence) (: 9 u32)))))
+
+(defn sleep-fence! :cc (cc/NativeCc/C) [(context (ptr u8)) (us u32)] (-> void)
+  (let [state (cast (ptr FenceFixture) context)]
+    (when (= us 60) (set! (.sleeps state) (+ (.sleeps state) 1)))))
+
+(defn verify-fence! [] (-> bool)
+  (let [(mut state) (zeroed FenceFixture)
+        context (cast (ptr u8) (mut state))
+        (mut io) (gfx/RingIo :read (fnptr-of read-wptr) :write (fnptr-of write-wptr!)
+                             :submit (fnptr-of submit-unused) :delay (fnptr-of sleep-fence!))]
+    (and (not (wait-fence! context (mut io) (fnptr-of invalidate-fence!)
+                           (field (mut state) fence) 9 2))
+         (= (.invalidations state) 2)
+         (= (.sleeps state) 1)
+         (wait-fence! context (mut io) (fnptr-of invalidate-fence!)
+                      (field (mut state) fence) 9 2)
+         (= (.invalidations state) 3)
+         (= (.sleeps state) 1))))
+
+(defstruct QueueFixture [(doorbell u32)])
+
+(defn queue-read :cc (cc/NativeCc/C) [(context (ptr u8)) (reg u32)] (-> u32)
+  (if (= reg 0x1083) (.doorbell (cast (ptr QueueFixture) context)) 0xffffffff))
+
+(defn queue-write! :cc (cc/NativeCc/C) [(context (ptr u8)) (reg u32) (value u32)] (-> void)
+  (when (= reg 0x1083) (set! (.doorbell (cast (ptr QueueFixture) context)) value)))
+
+(defn queue-noop! :cc (cc/NativeCc/C) [(context (ptr u8))] (-> void) (do))
+
+(defn verify-queue! [] (-> bool)
+  (let [ring (cast (ptr u32) (primitive/alloc-static (array u32 1024)))
+        buffer (cast (ptr u32) (primitive/alloc-static (array u32 256)))
+        (mut request) (zeroed (array u32 256))
+        wire (cast (ptr u32) (mut request))
+        (mut fence) (: 0 u32)
+        (mut state) (QueueFixture :doorbell 0)
+        context (cast (ptr u8) (mut state))
+        (mut queue) (CommandQueue :ring ring :command buffer :fence (cast (ptr u32) (mut fence))
+                                  :command-gpu 0x123456000 :fence-gpu 0x200004
+                                  :sequence 0xffffffff :in-flight false)
+        (mut io) (gfx/RingIo :read (fnptr-of queue-read) :write (fnptr-of queue-write!)
+                             :submit (fnptr-of submit-unused) :delay (fnptr-of delay-test!))]
+    (and (load-toc-command! wire 256 0x4800000 2304)
+         (queue-command! (mut queue) context (mut io) 0x1000 (fnptr-of queue-noop!)
+                         (slice::new wire 256))
+         (= (.doorbell state) 16)
+         (= (load (index ring 5)) 1)
+         (not (queue-command! (mut queue) context (mut io) 0x1000 (fnptr-of queue-noop!)
+                              (slice::new wire 256)))
+         (match (reap-command! (mut queue) context (mut io) (fnptr-of queue-noop!) 1)
+           (Pending [] true)
+           (_ false))
+         (do
+           (store! (index buffer 216) (: 0 u32))
+           (store! (index buffer 220) (: 0x400000 u32))
+           (set! fence 1)
+           (match (reap-command! (mut queue) context (mut io) (fnptr-of queue-noop!) 1)
+             (Complete [status] (and (= status 0) (= (returned-tmr-size (mut queue)) 0x400000)))
+             (_ false)))
+         (not (.in-flight queue)))))
+
+(defn verify! [] (-> bool)
+  (let [(mut state)
+          (Fixture
+            :position 0
+            :mode 0
+            :message 0x80000000
+            :elapsed 0
+            :valid true)
+        context (cast (ptr u8) (mut state))
+        (mut io)
+          (gfx/RingIo
+            :read (fnptr-of read-test)
+            :write (fnptr-of write-test!)
+            :submit (fnptr-of submit-unused)
+            :delay (fnptr-of delay-test!))]
+    (and (vram/verify!)
+         (gart/verify!)
+         (hub/verify!)
+         (verify-packets!)
+         (verify-publish!)
+         (verify-fence!)
+         (verify-queue!)
+         (= (create-ring! context (mut io) 0x1000 0x123456000 4096 4) 0)
+         (= (.position state) 4)
+         (= (.elapsed state) 20000)
+         (.valid state)
+         (= (stop-ring! context (mut io) 0x1000 4) 0)
+         (= (.position state) 5)
+         (= (.elapsed state) 40000)
+         (.valid state)
+         (do
+           (set! (.message state) 0xffffffff)
+           (= (create-ring! context (mut io) 0x1000 0x123456000 4096 4) -110))
+         (= (.position state) 5)
+         (do
+           (set! (.position state) 0)
+           (set! (.mode state) 1)
+           (set! (.message state) 0x80000000)
+           (= (create-ring! context (mut io) 0x1000 0x123456000 4096 4) -5))
+         (.valid state))))

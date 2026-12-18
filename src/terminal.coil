@@ -1,0 +1,577 @@
+(module terminal)
+(import "coil.cc" :as cc)
+(import "amd-wait" :as amd-wait)
+(import "amd-smu" :as amd-smu)
+(import "amd-cp-gfx" :as native-cp)
+(import "input" :as input)
+(import "acpi" :as acpi)
+(import "amd-atom" :as atom)
+(import "amd-cube" :as native-cube)
+(import "amd-psp-device" :as native-psp)
+(import "amd-native-gfx" :as native-gfx)
+(import "amd-mes" :as mes)
+(import "bluetooth-debug" :as debug)
+(import "bluetooth-p256" :as p256)
+(import "bluetooth-le" :as le)
+(import "bluetooth-classic" :as classic)
+(import "hid-pointer" :as pointer)
+(import "xhci" :as xhci)
+(import "mediatek-usb" :as btusb)
+(import "coil.primitive" :as primitive)
+(import "clock" :as clock)
+(import "desktop" :as desktop)
+(import "display" :as display)
+(import "linux-ne2k" :as linux-ne2k)
+(import "linux-gfx11" :as gfx11)
+(import "linux-psp13" :as psp13)
+(import "linux-virgl" :as virgl)
+(import "network" :as net)
+(import "packet-link" :as link)
+(import "pci" :as pci)
+(import "paging" :as paging)
+(import "physical-memory" :as memory)
+(import "physical-mapping" :as mapping)
+(import "live-probe" :as live-probe)
+(import "bluetooth-live" :as bluetooth-live)
+(import "serial" :as serial)
+(import "virtio-net" :as nic)
+
+(export run!)
+
+(defn gpu-status! [(status u32)] (-> void)
+  (if (= status virgl/OK)
+      (do
+        (serial/text! "GPU readback verified: 4096 pixels, BGRA word 0x")
+        (let [sample (virgl/sample)]
+          (for i (range 0 4)
+            (let [shift (cast u32 (* (- 3 i) 8))]
+              (serial/hex! (cast u8 (>> sample shift)))))))
+      (do
+        (serial/text! "GPU test failed: 0x")
+        (serial/hex! (cast u8 (>> status 8)))
+        (serial/hex! (cast u8 status))))
+  (serial/text! "\n"))
+
+(defn draw-triangle! [(interactive bool)] (-> void)
+  (let [status (virgl/triangle!)]
+    (if (= status virgl/OK)
+        (do
+          (serial/text! "3D triangle verified: coverage and perspective-correct RGB.\n")
+          (when interactive (desktop/show-triangle!)))
+        (gpu-status! status))))
+
+(defn start-native-display! [(window u64) (size u64) (reserved (Option u64))
+                             (bar u64) (bar-size u64) (doorbells u64)] (-> (slice u8))
+  (block :result
+    (debug/note! "Radeon engine wake")
+    (desktop/show-native-progress! "Waking the Radeon graphics engine")
+    (let [wake-status (native-gfx/wake! window size)]
+      (when (!= wake-status "") (return-from :result wake-status)))
+    (debug/record! "Checking Radeon firmware readiness")
+    (desktop/show-native-progress! "Checking Radeon firmware readiness")
+    (match (native-gfx/wait-firmware! window size 100)
+      (native-cp/FirmwareState/Ready [] (do))
+      (native-cp/FirmwareState/Busy [] (return-from :result "Radeon command processor stayed busy after wake"))
+      (native-cp/FirmwareState/Unreadable [] (return-from :result "Radeon firmware status is unreadable"))
+      (native-cp/FirmwareState/Absent []
+        (debug/note! "PSP firmware upload")
+        (desktop/show-native-progress! "Uploading Radeon firmware through the PSP")
+        (match (native-psp/probe-result! window size reserved bar bar-size true)
+          (native-psp/ProbeResult/Status [status] (return-from :result status))
+          (native-psp/ProbeResult/Uploaded []
+            (debug/note! "PSP accepted firmware and autoload")
+            (serial/text! "Native PSP completed the GFX firmware upload\n")
+            (let [imu-status (native-gfx/enable-imu! window size)]
+              (when (!= imu-status "") (return-from :result imu-status)))
+            (debug/note! "SMU enabled the graphics IMU")
+            (match (native-gfx/wait-firmware! window size 1000)
+              (native-cp/FirmwareState/Ready [] (do))
+              (_ (return-from :result (native-gfx/firmware-diagnostic! window size))))))))
+    (debug/record! "Initializing Radeon VM hubs and graphics queue")
+    (desktop/show-native-progress! "Initializing Radeon VM hubs and graphics queue")
+    (native-gfx/test-ring! window size reserved bar bar-size doorbells true)))
+
+(defn show-radeon-result! [(mode u32) (status (slice u8))] (-> void)
+  (serial/text! status)
+  (serial/text! "\n")
+  (when (>= mode 4)
+    (debug/note! status)
+    (let [cube (native-gfx/verified-cube)]
+      (if (= cube 0)
+          (desktop/show-native-status! status)
+          (desktop/show-native-cube! cube)))))
+
+(defn test-native-cube! [] (-> void)
+  (if (= (native-gfx/verified-cube) 0)
+      (radeon-probe! 4)
+      (let [status (native-gfx/redraw!)]
+        (if (= status "")
+            (do
+              (serial/text! "Native Radeon rendered and verified all cube pixels\n")
+              (desktop/show-native-cube! (native-gfx/verified-cube)))
+            (do
+              (serial/text! status)
+              (serial/text! "\n")
+              (desktop/show-native-status! status))))))
+
+(defn enable-radeon-dma! [(device pci/Address)] (-> bool)
+  (let [command (& (pci/read-config device 4) 0xffff)]
+    (when (= (& command 4) 0)
+      ; Upper bits are PCI status, including write-one-to-clear flags.
+      (pci/write-config! device 4 (| command 4)))
+    (= (& (pci/read-config device 4) 6) 6)))
+
+(defn radeon-bar-size [(device pci/Address) (number u32) (base u64)] (-> u64)
+  (let [size (pci/firmware-bar-size device number base)]
+    (if (= size 0) (pci/resizable-bar-size device number base) size)))
+
+(defn write-diagnostic-hex! [(out (ptr u8)) (value u64) (width i64)] (-> void)
+  (let [digits "0123456789ABCDEF"]
+    (for i (range 0 width)
+      (let [digit (& (>> value (cast u64 (* (- width 1 i) 4))) 15)]
+        (store! (index out i) (get digits (cast i64 digit)))))))
+
+(defn hex-digit [(byte u8)] (-> i64)
+  (cond (and (>= byte 48) (<= byte 57)) (- (cast i64 byte) 48)
+        (and (>= byte 65) (<= byte 70)) (- (cast i64 byte) 55)
+        (and (>= byte 97) (<= byte 102)) (- (cast i64 byte) 87)
+        :else -1))
+
+(defn install-serial-probe! [(encoded (slice u8))] (-> bool)
+  (block :result
+    (when (or (= (len encoded) 0) (!= (% (len encoded) 2) 0) (> (len encoded) 246))
+      (return-from :result false))
+    (let [(mut buffer) (zeroed (array u8 123))
+          bytes (cast (ptr u8) (mut buffer))
+          length (/ (len encoded) 2)]
+      (for i (range 0 length)
+        (let [high (hex-digit (get encoded (* i 2)))
+              low (hex-digit (get encoded (+ (* i 2) 1)))]
+          (when (or (< high 0) (< low 0)) (return-from :result false))
+          (store! (index bytes i) (cast u8 (+ (* high 16) low)))))
+      (live-probe/install! (slice::new bytes length)))))
+
+(defn radeon-resources! [(base u64) (size u64) (reported bool)
+                         (vram u64) (vram-size u64)] (-> (slice u8))
+  (let [out (cast (ptr u8) (primitive/alloc-static (array u8 64)))
+        template "BAR5 00000000 SIZE 00000000 P BAR0 000000000000 SIZE 00000000"]
+    (for i (range 0 (len template))
+      (store! (index out i) (get template i)))
+    (write-diagnostic-hex! (index out 5) base 8)
+    (write-diagnostic-hex! (index out 19) size 8)
+    (when reported (store! (index out 28) (: 70 u8)))
+    (write-diagnostic-hex! (index out 35) vram 12)
+    (write-diagnostic-hex! (index out 53) vram-size 8)
+    (slice::new out (len template))))
+
+(defn map-radeon-doorbells! [(device pci/Address)] (-> u64)
+  (let [base (pci/memory-bar device 2)
+        reported (radeon-bar-size device 2 base)
+        size (if (and (!= base 0) (= reported 0))
+                 (pci/probe-memory-bar64-size! device 2)
+                 reported)]
+    (cond (or (= base 0) (!= (& base 4095) 0) (< size 4096))
+            (do (debug/note! "Radeon BAR2 doorbell resource invalid") 0)
+          (mapping/uncached-identity-range? base 1) base
+          :else (let [alias (mapping/map! base 1 0)]
+                  (if (= alias 0)
+                      (let [reserved (mapping/reserve-mmio-window! base 1 0)]
+                        (when (= reserved 0) (debug/note! "Radeon BAR2 reserved mapping unavailable"))
+                        reserved)
+                      alias)))))
+
+(defn radeon-probe! [(mode u32)] (-> void)
+  (let [id (: 0x15861002 u32)
+        (mut device) (zeroed pci/Address)]
+    (if (not (pci/find-device! id (mut device)))
+        (show-radeon-result! mode "Strix Halo Radeon not found")
+        (let [base (pci/memory-bar device 5)
+              reported-size (radeon-bar-size device 5 base)
+              size (if (and (= reported-size 0) (!= base 0))
+                       (pci/probe-memory-bar32-size! device 5)
+                       reported-size)
+              framebuffer-bar (pci/memory-bar device 0)
+              framebuffer-bar-size (radeon-bar-size device 0 framebuffer-bar)
+              resources (radeon-resources! base size (!= reported-size 0)
+                                            framebuffer-bar framebuffer-bar-size)
+              bios
+                (acpi/vbios-image (acpi/vfct)
+                                  (.bus device)
+                                  (.slot device)
+                                  (.function device)
+                                  id)]
+          (when (>= mode 4)
+            (debug/note! resources)
+            (desktop/show-radeon-diagnostics! resources "CHECKING PCI RESOURCES"))
+          (cond (= base 0)
+                  (show-radeon-result! mode "Strix Halo Radeon MMIO BAR unavailable")
+                (or (= size 0) (> size 0x10000000) (!= (& base 4095) 0))
+                  (show-radeon-result! mode "Strix Halo Radeon MMIO resource unavailable")
+                (or (= (len (atom/data-table bios atom/FIRMWARE-INFO)) 0)
+                    (= (len (atom/data-table bios atom/GRAPHICS-INFO)) 0)
+                    (= (len (atom/data-table bios atom/DISPLAY-OBJECTS)) 0)
+                    (= (len (atom/data-table bios atom/DISPLAY-CONTROLLER)) 0))
+                  (show-radeon-result! mode "Strix Halo Radeon VBIOS tables unavailable")
+                :else
+                  (if (= (& (pci/read-config device 4) 2) 0)
+                      (show-radeon-result! mode "Strix Halo Radeon memory decoding unavailable")
+                      (let [pages (/ (+ size 4095) 4096)
+                            direct (mapping/uncached-identity-range? base pages)
+                            alias (if direct (: 0 u64) (mapping/map! base pages 0))
+                            window (cond direct base
+                                         (!= alias 0) alias
+                                         :else (mapping/reserve-mmio-window! base pages 0))]
+                        (if (= window 0)
+                            (do
+                              (when (>= mode 4)
+                                (desktop/show-radeon-diagnostics! resources "IDENTITY AND ALIAS CHECKS FAILED"))
+                              (show-radeon-result! mode (mapping/map-failure)))
+                            (do
+                              (when (>= mode 4)
+                                (debug/note! (mapping/map-route window))
+                                (desktop/show-radeon-diagnostics! resources (mapping/map-route window)))
+                              (let [reserved (atom/firmware-reserved-vram bios)
+                                    doorbells (if (>= mode 3) (map-radeon-doorbells! device) (: 0 u64))]
+                                (show-radeon-result! mode
+                                  (cond (and (!= mode 0) (not (enable-radeon-dma! device)))
+                                          "Radeon PCI bus mastering unavailable"
+                                        (>= mode 4)
+                                          (start-native-display! window size reserved framebuffer-bar framebuffer-bar-size doorbells)
+                                        (= mode 3)
+                                          (let [wake-status (native-gfx/wake! window size)]
+                                            (if (= wake-status "")
+                                                (native-gfx/test-ring! window size reserved framebuffer-bar
+                                                                       framebuffer-bar-size doorbells false)
+                                                wake-status))
+                                        (!= mode 0)
+                                          (native-psp/probe! window size reserved framebuffer-bar framebuffer-bar-size
+                                                             (= mode 2))
+                                        :else
+                                          (gfx11/discovery-status! window size reserved framebuffer-bar framebuffer-bar-size))))
+                              (when (and (!= alias 0) (not (native-gfx/retains-window? window)))
+                                (mapping/unmap! window)))))))))))
+
+(defn strix-halo-radeon? [] (-> bool)
+  (let [(mut device) (zeroed pci/Address)]
+    (pci/find-device! 0x15861002 (mut device))))
+
+(defn framework-bluetooth? [] (-> bool)
+  (let [(mut device) (zeroed pci/Address)]
+    (pci/find-device! 0x15881022 (mut device))))
+
+(defn connect-bluetooth! [(dma u64) (peer u64)] (-> void)
+  (let [status (xhci/probe-bluetooth-peer! (+ dma 28672) peer)]
+    (serial/text! status)
+    (serial/text! "\n")
+    (desktop/show-bluetooth-status! status)))
+
+(defn setup-bluetooth! [(dma u64)] (-> void)
+  (connect-bluetooth! dma le/SETUP-FLAG))
+
+(defn read-line! [(buffer (ptr u8))] (-> i64)
+  (block :read
+    (let [(mut length) 0]
+      (while true
+        (while (not (serial/ready?))
+          (desktop/poll!)
+          (when (or (desktop/take-native-rotation!) (native-gfx/frame-due?))
+            (let [status (native-gfx/redraw!)]
+              (if (= status "")
+                  (desktop/refresh!)
+                  (do
+                    (debug/note! status)
+                    (desktop/show-native-status! status))))))
+        (let [byte (serial/read-byte)]
+          (cond (= byte 13) (do (serial/text! "\n") (return-from :read length))
+                (= byte 10) (do (serial/text! "\n") (return-from :read length))
+                (or (= byte 8) (= byte 127))
+                  (when (> length 0)
+                    (set! length (- length 1))
+                    (do (serial/write! 8) (serial/write! 32) (serial/write! 8)))
+                (and (>= byte 32) (< byte 127) (< length 259))
+                  (do
+                    (store! (index buffer length) (cast u8 byte))
+                    (set! length (+ length 1))
+                    (serial/write! (cast u8 byte)))))))
+    0))
+
+(defn poll-during-radeon! :cc (cc/NativeCc/C) [] (-> void)
+  (desktop/poll!))
+
+(defn run! [(dma u64) (display-ready bool)] (-> never)
+  (serial/initialize!)
+  (serial/text! "\nCoil OS terminal\n")
+  (when display-ready
+    (do (serial/text! (display/description)) (serial/text! "\n")))
+  (let [device (primitive/alloc-static nic/Device)
+        network (primitive/alloc-static net/Network)
+        packet-link (primitive/alloc-static link/Link)
+        buffer (cast (ptr u8) (primitive/alloc-static (array u8 260)))
+        timed (clock/initialize!)
+        has-radeon (and timed display-ready (strix-halo-radeon?))
+        has-collector (and timed display-ready (framework-bluetooth?))
+        interactive
+          (and display-ready (desktop/start! (and timed (acpi/has-8042?))
+                                             (or has-radeon has-collector)))
+        native-radeon (and interactive has-radeon)
+        framework (and interactive has-collector)
+        gpu-status (if timed (virgl/start! (+ dma 8192)) (: 0 u32))
+        (mut gpu-color) (: 1 u32)
+        backend
+          (cond (not timed) ""
+                (nic/initialize! device dma)
+                  (do (nic/bind-link! device packet-link) "Coil VirtIO")
+                (linux-ne2k/bind! packet-link) "Linux ne2k-pci (v6.12)"
+                :else "")
+        ready (and (!= backend "") (net/initialize! network packet-link))]
+    (when (and timed
+               interactive
+               (not (desktop/input-ready?))
+               (xhci/start-input! (+ dma 28672)))
+      (desktop/refresh!)
+      (cond (and (xhci/keyboard-active?) (xhci/mouse-active?))
+              (serial/text! "Desktop ready: USB boot keyboard and mouse\n")
+            (xhci/keyboard-active?)
+              (serial/text! "Desktop ready: USB boot keyboard\n")
+            :else (serial/text! "Desktop ready: USB boot mouse\n")))
+    (when (and timed interactive)
+      (amd-wait/install! (fnptr-of poll-during-radeon!)))
+    (when (or native-radeon framework)
+      (debug/record! (display/description))
+      (desktop/refresh!))
+    (when native-radeon (radeon-probe! 5))
+    (when framework
+      (desktop/show-collector-status! "Starting Bluetooth diagnostic collector")
+      (let [status (xhci/probe-bluetooth-peer! (+ dma 28672) le/DEBUG-FLAG)]
+        (serial/text! status)
+        (serial/text! "\n")
+        (debug/record! status)
+        (desktop/show-collector-status! status)))
+    (when (virgl/present?)
+      (serial/text! "GPU driver: Linux VirtIO GPU (v6.12), VirGL\n")
+      (gpu-status! gpu-status)
+      (when (= gpu-status virgl/OK)
+        (draw-triangle! interactive)
+        (when (and interactive (desktop/start-cube!))
+          (serial/text! "Rotating cube active in the graphics window.\n"))))
+    (when (desktop/input-ready?)
+      (serial/text! "Desktop ready: PS/2 keyboard and mouse\n"))
+    (when (!= backend "")
+      (serial/text! "Ethernet driver: ")
+      (serial/text! backend)
+      (serial/text! "\n"))
+    (if ready
+        (do
+          (serial/text! "DHCP lease: ")
+          (net/print-ip! (net/local-ip network))
+          (serial/text! " via ")
+          (net/print-ip! (net/gateway-ip network))
+          (serial/text! "\n"))
+        (serial/text! "Network initialization failed.\n"))
+    (serial/text! "Commands: help, gpu, gpu3d, triangle, cube, xhci, xhci-bt, xhci-bt-usb, xhci-key, bt-firmware, bt-crypto, bt-connect, bt-secure, bt-passkey, bt-classic, bt-setup, radeon, radeon-psp, radeon-firmware, radeon-ring, radeon-cube, radeon-shader, gfx11, gfx11-firmware, psp13, pci-bars, paging, pages, mappings, net, dns HOST, get HOST\n")
+    (loop (serial/text! "coil> ")
+      (let [length (read-line! buffer)
+            command (slice::new buffer length)]
+        (cond (and (> length 11) (= (slice::new buffer 11) "live-probe "))
+                (serial/text! (if (install-serial-probe! (slice::new (index buffer 11) (- length 11)))
+                                  "Live probe installed\n"
+                                  "Live probe rejected\n"))
+              (= command "live-run")
+                (match (live-probe/run 5)
+                  (None [] (serial/text! "No live probe installed\n"))
+                  (Some [value]
+                    (let [(mut hex) (zeroed (array u8 16))
+                          bytes (cast (ptr u8) (mut hex))]
+                      (write-diagnostic-hex! bytes value 16)
+                      (serial/text! (slice::new bytes 16))
+                      (serial/text! "\n"))))
+              (= command "mappings")
+                (serial/text! (if (mapping/verify!)
+                                  "Physical alias mapping verified\n"
+                                  "Physical alias mapping failed\n"))
+              (= command "pages")
+                (serial/text! (if (memory/verify!)
+                                  "Physical page allocation verified\n"
+                                  "Physical page allocation failed\n"))
+              (= command "paging")
+                (serial/text! (if (and (paging/identity-mapped? dma)
+                                       (not (paging/identity-mapped? 0x0200000000000000)))
+                                  "UEFI identity mapping verified\n"
+                                  "UEFI identity mapping unavailable\n"))
+              (= command "gfx11-firmware")
+                (do (serial/text! (gfx11/verify-firmware!)) (serial/text! "\n"))
+              (= command "psp13")
+                (serial/text! (if (and (psp13/verify!) (native-psp/verify-mapping-search!)
+                                       (native-psp/verify-staging!) (amd-smu/verify!))
+                                  "Linux PSP13 mailbox fixture verified\n"
+                                  "Linux PSP13 mailbox fixture failed\n"))
+              (= command "gfx11")
+                (serial/text! (if (and (gfx11/verify!) (mes/verify!))
+                                  "Linux GFX11 ring fixture verified\n"
+                                  "Linux GFX11 ring fixture failed\n"))
+              (= command "pci-bars")
+                (let [(mut device) (zeroed pci/Address)]
+                  (serial/text! (if (xhci/verify-legacy-handoff!)
+                                    "USB firmware handoff mask verified\n"
+                                    "USB firmware handoff mask failed\n"))
+                  (serial/text! (if (display/verify-gop-layout!)
+                                    "UEFI GOP mask decoding verified\n"
+                                    "UEFI GOP mask decoding failed\n"))
+                  (serial/text! (if (pci/verify-resizable-bar!)
+                                    "PCI Resizable BAR decode verified\n"
+                                    "PCI Resizable BAR decode failed\n"))
+                  (serial/text! (if (and (pci/find-device! 0x11111234
+                                                           (mut device))
+                                         (>= (pci/firmware-bar-size device
+                                                                    2
+                                                                    (pci/memory-bar device
+                                                                                    2))
+                                             4096))
+                                    "UEFI PCI BAR snapshot verified\n"
+                                    "UEFI PCI BAR snapshot unavailable\n")))
+              (= command "radeon") (radeon-probe! 0)
+              (= command "radeon-psp")
+                (if timed (radeon-probe! 1) (serial/text! "ACPI timer unavailable\n"))
+              (= command "radeon-firmware")
+                (if timed (radeon-probe! 2) (serial/text! "ACPI timer unavailable\n"))
+              (= command "radeon-shader")
+                (serial/text! (if (and (native-cube/verify!) (native-gfx/verify-frame-copy!)
+                                       (native-gfx/verify-fault-message!))
+                                  "Native Radeon cube shader and command fixture verified\n"
+                                  "Native Radeon cube shader fixture failed\n"))
+              (= command "radeon-cube")
+                (if timed (test-native-cube!) (serial/text! "ACPI timer unavailable\n"))
+              (= command "radeon-ring")
+                (if timed (radeon-probe! 3) (serial/text! "ACPI timer unavailable\n"))
+              (= command "bt-debug")
+                (if timed
+                    (let [status (xhci/probe-bluetooth-peer! (+ dma 28672) le/DEBUG-FLAG)]
+                      (serial/text! status)
+                      (serial/text! "\n"))
+                    (serial/text! "ACPI timer unavailable\n"))
+              (= command "bt-crypto")
+                (do
+                  (serial/text! (if (and (debug/verify!) (bluetooth-live/verify!))
+                                  "Bluetooth debug packet fixture verified\n"
+                                  "Bluetooth debug packet fixture failed\n"))
+                  (serial/text! (if (p256/verify?)
+                                    "Bluetooth host P-256 verified\n"
+                                    "Bluetooth host P-256 test failed\n"))
+                  (serial/text! (if (pointer/verify!)
+                                    "Bluetooth HID pointer layout verified\n"
+                                    "Bluetooth HID pointer layout test failed\n"))
+                  (serial/text! (if (input/verify-release!)
+                                    "Bluetooth saturated input release verified\n"
+                                    "Bluetooth saturated input release failed\n"))
+                  (serial/text! (if (classic/verify!)
+                                    "Bluetooth Classic HID packet fixture verified\n"
+                                    "Bluetooth Classic HID packet fixture failed\n")))
+              (= command "bt-firmware")
+                (do (serial/text! (btusb/firmware-status)) (serial/text! "\n"))
+              (= command "xhci-key")
+                (do
+                  (serial/text! (if timed
+                                    (xhci/probe-keyboard! (+ dma 28672))
+                                    "ACPI timer unavailable"))
+                  (serial/text! "\n"))
+              (= command "xhci-bt-usb")
+                (do
+                  (serial/text! (if timed
+                                    (xhci/probe-usb-bluetooth! (+ dma 28672))
+                                    "ACPI timer unavailable"))
+                  (serial/text! "\n"))
+              (or (and (>= length 11) (= (slice::new buffer 11) "bt-connect "))
+                  (and (>= length 10) (= (slice::new buffer 10) "bt-secure "))
+                  (and (>= length 11) (= (slice::new buffer 11) "bt-passkey "))
+                  (and (>= length 11) (= (slice::new buffer 11) "bt-classic ")))
+                (let [passkey (and (>= length 11) (= (slice::new buffer 11) "bt-passkey "))
+                      classic-link (and (>= length 11) (= (slice::new buffer 11) "bt-classic "))
+                      secure (or passkey classic-link (= (slice::new buffer 10) "bt-secure "))
+                      offset (if (= (slice::new buffer 10) "bt-secure ") 10 11)
+                      address (le/peer-address (slice::new (index buffer offset) (- length offset)))
+                      flags (cond classic-link (| le/CLASSIC-FLAG le/SECURE-FLAG)
+                                  passkey (| le/PASSKEY-FLAG le/SECURE-FLAG)
+                                  secure le/SECURE-FLAG
+                                  :else 0)
+                      peer (if (!= address 0) (| address flags) 0)]
+                  (cond (= peer 0)
+                          (serial/text! "Usage: bt-connect or bt-secure or bt-passkey or bt-classic 0|1 AA:BB:CC:DD:EE:FF")
+                        (not timed) (serial/text! "ACPI timer unavailable")
+                        :else
+                          (do
+                            (serial/text! (xhci/probe-bluetooth-peer! (+ dma 28672) peer))
+                            (desktop/refresh!)))
+                  (serial/text! "\n"))
+              (= command "bt-setup")
+                (if timed (setup-bluetooth! dma)
+                    (serial/text! "ACPI timer unavailable\n"))
+              (= command "xhci-bt")
+                (do
+                  (serial/text! (if timed
+                                    (xhci/probe-framework-bluetooth! (+ dma
+                                                                        28672))
+                                    "ACPI timer unavailable"))
+                  (serial/text! "\n"))
+              (= command "xhci")
+                (do
+                  (serial/text! (if timed
+                                    (xhci/probe! (+ dma 28672))
+                                    "ACPI timer unavailable"))
+                  (serial/text! "\n"))
+              (= command "") (do)
+              (= command "help")
+                (serial/text! "gpu       Change the display palette\ngpu3d     Run a VirGL clear and verify GPU readback\ntriangle  Draw and verify a shaded 3D triangle\ncube      Start the rotating 3D cube\nxhci      Test the first xHCI controller\nxhci-bt   Configure the Framework Bluetooth USB device\nxhci-key  Verify a USB keyboard A report\nbt-firmware  Validate the embedded MediaTek firmware image\nbt-secure TYPE ADDRESS  Connect an LE HID device with ephemeral pairing\nbt-passkey TYPE ADDRESS  Pair by typing a code on an LE keyboard\nbt-classic 0 ADDRESS  Pair a Classic HID keyboard\nbt-setup  Discover the Framework's Bluetooth keyboard and mouse\nradeon    Check the Strix Halo PCI function and VBIOS\nnet       Show network status\ndns HOST  Resolve an IPv4 address\nget HOST  Fetch / over HTTP\n")
+              (= command "gpu")
+                (if (and display-ready (desktop/toggle!))
+                    (serial/text! "Display palette changed.\n")
+                    (serial/text! "Display unavailable.\n"))
+              (= command "gpu3d")
+                (if (= gpu-status virgl/OK)
+                    (do
+                      (set! gpu-color (^ gpu-color 1))
+                      (let [status (virgl/clear! gpu-color)]
+                        (gpu-status! status)
+                        (when (and interactive (= status virgl/OK))
+                          (desktop/show-gpu! (virgl/sample)))))
+                    (serial/text! "VirGL device unavailable.\n"))
+              (= command "triangle")
+                (if (= gpu-status virgl/OK)
+                    (draw-triangle! interactive)
+                    (serial/text! "VirGL device unavailable.\n"))
+              (= command "cube")
+                (if (and (= gpu-status virgl/OK) (desktop/start-cube!))
+                    (serial/text! "Rotating cube active in the graphics window.\n")
+                    (serial/text! "VirGL desktop unavailable.\n"))
+              (= command "net")
+                (if ready
+                    (do
+                      (serial/text! "IPv4 ")
+                      (net/print-ip! (net/local-ip network))
+                      (serial/text! ", gateway ")
+                      (net/print-ip! (net/gateway-ip network))
+                      (serial/text! ", MAC ")
+                      (for i (range 0 6)
+                        (when (> i 0) (serial/write! 58))
+                        (serial/hex! (link/mac packet-link i)))
+                      (serial/text! "\n"))
+                    (serial/text! "Network unavailable.\n"))
+              (and (> length 4) (= (slice::new buffer 4) "dns "))
+                (if ready
+                    (let [address
+                            (net/resolve! network
+                                          (slice::new (index buffer 4)
+                                                      (- length 4)))]
+                      (if (= address 0)
+                          (serial/text! "DNS lookup failed.\n")
+                          (do (net/print-ip! address) (serial/text! "\n"))))
+                    (serial/text! "Network unavailable.\n"))
+              (and (> length 4) (= (slice::new buffer 4) "get "))
+                (if ready
+                    (do
+                      (when (not (net/fetch! network
+                                             (slice::new (index buffer 4)
+                                                         (- length 4))))
+                        (serial/text! "\nFetch failed or timed out."))
+                      (serial/text! "\n"))
+                    (serial/text! "Network unavailable.\n"))
+              :else (serial/text! "Unknown command. Type help.\n"))))))

@@ -1,0 +1,103 @@
+(module amd-pm4)
+(import "coil.primitive" :as primitive)
+(import "dma-cache" :as cache)
+
+(export Ring WritePointer submit! retire-through! verify!)
+
+(defsum WritePointer
+  (Doorbell [(address (ptr u64))])
+  (RegisterPointer [(low (ptr u32)) (high (ptr u32))]))
+
+(defstruct Ring
+  [(words (ptr u32)) (capacity u32) (consumer (ptr u32)) (retired (Option u32))
+   (producer-writeback (ptr u64)) (write-pointer WritePointer) (producer u64)])
+
+(defn read-consumer [(address (ptr u32))] (-> u32)
+  (cache/synchronize! (cast u64 address) 4)
+  (primitive/volatile-load u32 address))
+
+(defn retire-through! [(ring (ptr Ring)) (start u64)] (-> void)
+  ; A completed fence proves all earlier batches retired. Leave the
+  ; fenced batch itself reserved, since its trailing NOPs can still be in flight.
+  (match (.retired ring)
+    (Some [_] (set! (.retired ring) (Some (cast u32 start))))
+    (None [] (do))))
+
+; Linux GFX11 rings publish a 64-bit write position, but hardware writes
+; back only the low 32 bits of its read position. Ring capacity stays below
+; the counter's ambiguity threshold and each commit is padded to 256 dwords.
+(defn submit! [(ring (ptr Ring)) (packet (slice u32))] (-> bool)
+  (let [capacity (.capacity ring)
+        mask (- capacity 1)
+        position (.producer ring)
+        length (len packet)]
+    (if (or (< capacity 512) (>= capacity 0x80000000)
+            (!= (& capacity mask) 0) (!= (& position 255) 0)
+            (= length 0) (>= length (cast i64 capacity)))
+        false
+        (let [consumer (match (.retired ring)
+                         (Some [position] position)
+                         (None [] (read-consumer (.consumer ring))))
+              used (- (cast u32 position) consumer)
+              required (& (+ (cast u32 length) 255) 0xffffff00)]
+          (if (or (>= used capacity) (>= required (- capacity used)))
+              false
+              (let [words (.words ring)
+                    first (cast u32 position)
+                    next (+ position (cast u64 required))
+                    ring-index (& first mask)
+                    tail (- capacity ring-index)
+                    before-wrap (if (< tail required) tail required)]
+                (for i (range 0 length)
+                  (let [at (cast i64 (& (+ first (cast u32 i)) mask))]
+                    (primitive/volatile-store! (index words at) (get packet i))))
+                (for i (range length (cast i64 required))
+                  (let [at (cast i64 (& (+ first (cast u32 i)) mask))]
+                    (primitive/volatile-store! (index words at) (: 0xffff1000 u32))))
+                (cache/synchronize! (cast u64 (index words (cast i64 ring-index))) (* (cast u64 before-wrap) 4))
+                (when (< before-wrap required)
+                  (cache/synchronize! (cast u64 words) (* (cast u64 (- required before-wrap)) 4)))
+                (primitive/volatile-store! (.producer-writeback ring) next)
+                (cache/synchronize! (cast u64 (.producer-writeback ring)) 8)
+                (match (.write-pointer ring)
+                  (Doorbell [address] (primitive/volatile-store! address next))
+                  (RegisterPointer [low high]
+                    (primitive/volatile-store! low (cast u32 next))
+                    (primitive/volatile-store! high (cast u32 (>> next 32)))))
+                (set! (.producer ring) next)
+                true))))))
+
+(defn verify! [] (-> bool)
+  (let [words (cast (ptr u32) (primitive/alloc-static (array u32 1024)))
+        (mut producer) (: 0 u64)
+        (mut consumer) (: 0xfffffb00 u32)
+        (mut doorbell) (: 0 u64)
+        (mut ring)
+          (Ring :words words :capacity 1024 :producer 0xffffff00
+                :consumer (cast (ptr u32) (mut consumer)) :retired (None)
+                :producer-writeback (cast (ptr u64) (mut producer))
+                :write-pointer (Doorbell (cast (ptr u64) (mut doorbell))))
+        data (: [0xc0017900 0x40 0xdeadbeef] (slice u32))]
+    (and (not (submit! (mut ring) data))
+         (= doorbell 0)
+         (do
+           (set! consumer 0xffffff00)
+           (submit! (mut ring) data))
+         (= (load (index words 768)) 0xc0017900)
+         (= (load (index words 770)) 0xdeadbeef)
+         (= (load (index words 771)) 0xffff1000)
+         (= (load (index words 1023)) 0xffff1000)
+         (= producer 0x100000000)
+         (= doorbell 0x100000000)
+         (submit! (mut ring) data)
+         (= (load (index words 0)) 0xc0017900)
+         (= doorbell 0x100000100)
+         (do
+           (set! (.retired (mut ring)) (Some (: 0xfffffe00 u32)))
+           (not (submit! (mut ring) data)))
+         (do
+           (retire-through! (mut ring) 0x100000000)
+           (submit! (mut ring) data))
+         (= (load (index words 256)) 0xc0017900)
+         (= consumer 0xffffff00)
+         (= doorbell 0x100000200))))

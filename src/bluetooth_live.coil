@@ -1,0 +1,79 @@
+(module bluetooth-live)
+(import "coil.primitive" :as primitive)
+(import "bluetooth-le" :as le)
+(import "bluetooth-debug" :as debug)
+(import "live-probe" :as probe)
+
+(export Transfer reset! write! verify!)
+
+(defstruct Transfer [(size i64) (received i64) (bytes (array u8 4096))])
+
+(defn reset! [(transfer (ptr Transfer))] (-> void)
+  (set! (.size transfer) 0)
+  (set! (.received transfer) 0))
+
+(defn write! [(transfer (ptr Transfer)) (command (slice u8))] (-> u8)
+  (block :result
+    (when (= (len command) 0) (return-from :result 0x0d))
+    (let [operation (get command 0)]
+      (cond (= operation 1)
+              (do
+                (reset! transfer)
+                (when (!= (len command) 3) (return-from :result 0x0d))
+                (let [length (cast i64 (le/word command 1))]
+                  (when (or (= length 0) (> length 4096)) (return-from :result 0x0d))
+                  (set! (.size transfer) length)
+                  (debug/record! "Receiving live probe over Bluetooth")
+                  0))
+            (= operation 2)
+              (do
+                (when (< (len command) 4) (return-from :result 0x0d))
+                (let [offset (cast i64 (le/word command 1))
+                      count (- (len command) 3)
+                      bytes (cast (ptr u8) (field transfer bytes))]
+                  (when (or (!= offset (.received transfer))
+                            (> count (- (.size transfer) (.received transfer))))
+                    (return-from :result 0x07))
+                  (for i (range 0 count)
+                    (store! (index bytes (+ offset i)) (get command (+ i 3))))
+                  (set! (.received transfer) (+ offset count))
+                  0))
+            (= operation 3)
+              (do
+                (when (!= (len command) 1) (return-from :result 0x0d))
+                (when (or (= (.size transfer) 0) (!= (.size transfer) (.received transfer)))
+                  (return-from :result 0x07))
+                (let [code (slice::new (cast (ptr u8) (field transfer bytes)) (.size transfer))]
+                  (set! (.size transfer) 0)
+                  (if (probe/install! code)
+                      (do (debug/record! "Live probe installed") 0)
+                      (do (debug/note! (probe/failure)) 0x80))))
+            (= operation 4)
+              (do
+                (when (!= (len command) 1) (return-from :result 0x0d))
+                (debug/record! "Running live probe")
+                (debug/refresh-display!)
+                (match (probe/run 5)
+                  (None [] (do (debug/record! "No live probe installed") 0x80))
+                  (Some [value]
+                    (let [(mut result) (zeroed (array u8 16))
+                          bytes (cast (ptr u8) (mut result))
+                          digits "0123456789ABCDEF"]
+                      (for i (range 0 16)
+                        (store! (index bytes i)
+                                (get digits (cast i64 (& (>> value (cast u64 (* (- 15 i) 4))) 15)))))
+                      (debug/note! "Live probe result")
+                      (debug/note! (slice::new bytes 16))
+                      0))))
+            :else 0x06))))
+
+(defn verify! [] (-> bool)
+  (let [transfer (primitive/alloc-static Transfer)]
+    (reset! transfer)
+    (and (= (write! transfer (: [2 0 0 1] (slice u8))) 7)
+         (= (write! transfer (: [1 2 0] (slice u8))) 0)
+         (= (write! transfer (: [2 1 0 1] (slice u8))) 7)
+         (= (write! transfer (: [2 0 0 42] (slice u8))) 0)
+         (= (write! transfer (: [3] (slice u8))) 7)
+         (= (write! transfer (: [2 1 0 17] (slice u8))) 0)
+         (= (.received transfer) 2))))

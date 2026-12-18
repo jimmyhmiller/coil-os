@@ -1,0 +1,186 @@
+(module display)
+(import "coil.primitive" :as primitive)
+(import "linux-bochs" :as bochs)
+(import "linux-cirrus" :as cirrus)
+
+(export WIDTH
+        HEIGHT
+        initialize!
+        install-gop!
+        PixelLayout
+        gop-layout
+        native-color
+        verify-gop-layout!
+        Scanout
+        gop-scanout
+        description
+        back-buffer
+        pitch
+        pixel-color
+        flip!
+        fill!)
+
+(const WIDTH 960)
+
+(const HEIGHT 540)
+
+(const PIXELS (* WIDTH HEIGHT))
+
+(defstruct Channel [(shift u32) (maximum u32)])
+(defstruct PixelLayout [(format u32) (red Channel) (green Channel) (blue Channel)])
+
+(defn decode-channel [(mask u32)] (-> (Option Channel))
+  (block :result
+    (when (= mask 0) (return-from :result (None)))
+    (let [(mut shift) (: 0 u32)
+          (mut bits) mask]
+      (while (= (& bits 1) 0)
+        (set! bits (>> bits 1))
+        (set! shift (+ shift 1)))
+      (if (!= (& bits (+ bits 1)) 0)
+          (None)
+          (Some (Channel :shift shift :maximum bits))))))
+
+(defn gop-layout [(format u32) (red u32) (green u32) (blue u32) (reserved u32)]
+  (-> (Option PixelLayout))
+  (block :result
+    (when (<= format 1)
+      (return-from :result
+        (Some (PixelLayout :format format :red (zeroed Channel)
+                          :green (zeroed Channel) :blue (zeroed Channel)))))
+    ; This desktop writes four bytes per pixel. Bits 24 through 31
+    ; distinguish 32-bit elements from packed 24-bit or smaller elements.
+    (let [colors (| red (| green blue))]
+      (when (or (!= format 2) (= (& (| colors reserved) 0xff000000) 0)
+                (!= (| (& red green) (| (& green blue) (& blue red))) 0)
+                (!= (& colors reserved) 0))
+        (return-from :result (None))))
+    (let [r (match (decode-channel red)
+              (None [] (return-from :result (None))) (Some [part] part))
+          g (match (decode-channel green)
+              (None [] (return-from :result (None))) (Some [part] part))
+          b (match (decode-channel blue)
+              (None [] (return-from :result (None))) (Some [part] part))]
+      (Some (PixelLayout :format format :red r :green g :blue b)))))
+
+(defn encode-channel [(value u32) (channel Channel)] (-> u32)
+  (<< (cast u32 (/ (+ (* (cast u64 (& value 255)) (cast u64 (.maximum channel))) 127) 255))
+      (.shift channel)))
+
+(defn native-color [(layout PixelLayout) (color u32)] (-> u32)
+  (case (.format layout)
+    0 (| (& color 0xff00)
+         (| (<< (& color 0xff) 16) (>> (& color 0xff0000) 16)))
+    1 color
+    (| (encode-channel (>> color 16) (.red layout))
+       (| (encode-channel (>> color 8) (.green layout))
+          (encode-channel color (.blue layout))))))
+
+(defn verify-gop-layout! [] (-> bool)
+  (and (match (gop-layout 2 0x3ff00000 0x000ffc00 0x000003ff 0xc0000000)
+         (Some [layout]
+           (and (= (native-color layout 0xff8000) 0x3ff80800)
+                (= (native-color layout 0x0000ff) 0x3ff)))
+         (None [] false))
+       (match (gop-layout 2 0xf800 0x07e0 0x001f 0)
+         (None [] true) (Some [_] false))
+       (match (gop-layout 2 0xff0000 0x00ff00 0x00ff00 0xff000000)
+         (None [] true) (Some [_] false))))
+
+(defstruct Scanout [(address u64) (bytes u64)])
+
+(defsum Backend
+  (Unavailable)
+  (Bochs)
+  (Cirrus)
+  (Gop [(pixels (ptr u32)) (stride i64) (layout PixelLayout) (scanout Scanout)]))
+
+(defn backend [] (-> (ptr Backend))
+  (primitive/alloc-static Backend))
+
+(defn initialize! [] (-> bool)
+  (cond (cirrus/initialize!) (do (store! (backend) (Cirrus)) true)
+        (bochs/initialize!) (do (store! (backend) (Bochs)) true)
+        :else false))
+
+(defn gop-composed [] (-> (ptr u32))
+  (cast (ptr u32) (primitive/alloc-static (array u32 PIXELS))))
+
+(defn gop-presented [] (-> (ptr u32))
+  (cast (ptr u32) (primitive/alloc-static (array u32 PIXELS))))
+
+(defn gop-presented? [] (-> (ptr bool))
+  (primitive/alloc-static bool))
+
+(defn present-gop! [(scanout (ptr u32)) (stride i64)] (-> void)
+  (let [composed (gop-composed)
+        presented (gop-presented)
+        initialized (load (gop-presented?))]
+    (for y (range 0 HEIGHT)
+      (let [source (index composed (* y WIDTH))
+            previous (index presented (* y WIDTH))
+            destination (index scanout (* y stride))]
+        (for x (range 0 WIDTH)
+          (let [color (load (index source x))]
+            (when (or (not initialized) (!= color (load (index previous x))))
+              (primitive/volatile-store! (index destination x) color)
+              (store! (index previous x) color))))))
+    (store! (gop-presented?) true)))
+
+(defn install-gop! [(pixels (ptr u32))
+                    (physical u64)
+                    (width u64)
+                    (height u64)
+                    (stride u64)
+                    (layout PixelLayout)
+                    (capacity u64)] (-> bool)
+  (if (and (>= width WIDTH) (>= height HEIGHT))
+      (let [offset (+ (* (/ (- height HEIGHT) 2) stride) (/ (- width WIDTH) 2))]
+        (store! (gop-presented?) false)
+        (store! (backend)
+                (Gop (index pixels (cast i64 offset))
+                     (cast i64 stride)
+                     layout
+                     (Scanout :address physical :bytes capacity)))
+        true)
+      false))
+
+(defn gop-scanout [] (-> (Option Scanout))
+  (match (load (backend))
+    (Gop [_ _ _ scanout] (Some scanout))
+    (_ (None))))
+
+(defn pitch [] (-> i64)
+  WIDTH)
+
+(defn pixel-color [(color u32)] (-> u32)
+  (match (load (backend))
+    (Gop [_ _ layout _] (native-color layout color))
+    (_ color)))
+
+(defn description [] (-> (slice u8))
+  (match (load (backend))
+    (Unavailable [] "")
+    (Gop [_ _ _ _] "Display: UEFI GOP framebuffer, 960x540")
+    (Bochs [] "Display driver: Linux bochs DRM (v6.12), 960x540")
+    (Cirrus []
+            "Display driver: Linux Cirrus (v6.12), 960x540, 2D blitter verified")))
+
+(defn back-buffer [] (-> (ptr u32))
+  (match (load (backend))
+    (Unavailable [] (cast (ptr u32) 0))
+    (Gop [_ _ _ _] (gop-composed))
+    (Bochs [] (bochs/back-buffer))
+    (Cirrus [] (cirrus/back-buffer))))
+
+(defn flip! [] (-> bool)
+  (match (load (backend))
+    (Unavailable [] false)
+    (Gop [pixels stride _ _] (do (present-gop! pixels stride) true))
+    (Bochs [] (bochs/flip!))
+    (Cirrus [] (cirrus/flip!))))
+
+(defn fill! [(x i64) (y i64) (width i64) (height i64) (color u32)] (-> bool)
+  (match (load (backend))
+    (Cirrus [] (cirrus/fill! x y width height color))
+    (_ false)))

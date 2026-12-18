@@ -1,0 +1,646 @@
+(module tools.boot)
+(import "coil.alloc" :as alloc)
+(import "coil.primitive" :as primitive)
+(import "usb-image" :as usb)
+(import "coil.args" :as args)
+(import "coil.arraylist" :use *)
+(import "coil.cancellation" :as cancellation)
+(import "coil.fs" :as fs)
+(import "coil.io" :as io)
+(import "coil.subprocess" :as child)
+(import "coil.str" :as str)
+(import "coil.time" :as time)
+(import "mediatek-firmware" :as mediatek)
+(import "amd-firmware" :as amd)
+
+(const EFI-DIR "build/esp/EFI/BOOT")
+
+(const PSP-TOC-REVISIONS (: ["0" "1" "4"] (slice (slice u8))))
+
+(defn fail [(message (slice u8))] (-> never)
+  (io/print-str (io/stderr) message)
+  (io/print-str (io/stderr) "\n")
+  (args/exit-now 1))
+
+(defn fail-with [(T Display)] [(context (slice u8)) (detail T)] (-> never)
+  (fmt (io/stderr) "{}: {}\n" context detail)
+  (args/exit-now 1))
+
+(defn spawn! [(process (ptr child/Child))
+              (program (slice u8))
+              (arguments (slice (slice u8)))] (-> void)
+  (let [inherit (child/inherit-stdio)]
+    (match (child/Child::spawn (alloc/malloc-allocator)
+                               process
+                               program
+                               arguments
+                               inherit
+                               inherit
+                               inherit)
+      (Err [error] (fail-with program error))
+      (Ok [_] (do)))))
+
+(defn wait! [(process (ptr child/Child)) (program (slice u8))] (-> void)
+  (match (child/Child::wait process)
+    (Err [error] (fail-with program error))
+    (Ok [status]
+        (child/Child::close process)
+        (match status
+          (child/Exited [code]
+                        (when (!= code 0) (args/exit-now (cast i32 code))))
+          (child/Signaled [signal]
+                          (fail-with "Command terminated by signal" signal))))))
+
+(defn execute [(program (slice u8)) (arguments (slice (slice u8)))] (-> void)
+  (let [(mut process) (zeroed child/Child)]
+    (spawn! (mut process) program arguments)
+    (wait! (mut process) program)))
+
+(defn capture! [(program (slice u8))
+                (arguments (slice (slice u8)))
+                (output (ptr child/RunResult))
+                (limit i64)] (-> void)
+  (let [options
+          (child/RunOptions::new program
+                                 arguments
+                                 ""
+                                 limit
+                                 (* 1024 1024)
+                                 (None)
+                                 (cast (ptr cancellation/Cancellation) 0)
+                                 (zeroed time/Duration))]
+    (match (child/run (alloc/malloc-allocator) output options)
+      (Err [error] (fail-with program error))
+      (Ok [_]
+          (io/print-str (io/stderr) (.stderr output))
+          (match (.status output)
+            (child/Exited [code]
+                          (when (!= code 0) (args/exit-now (cast i32 code))))
+            (child/Signaled [signal]
+                            (fail-with "Command terminated by signal" signal)))
+          (when (.stdout-truncated output)
+            (fail-with "Command output exceeded capture limit" program))))))
+
+(defn emit-ir [] (-> void)
+  (let [allocator (alloc/malloc-allocator)
+        (mut output) (zeroed child/RunResult)]
+    (capture! "coil"
+              ["emit-ir"
+               "src/boot.coil"
+               "--target"
+               "x86_64-unknown-none"
+               "--release"]
+              (mut output)
+              (* 16 1024 1024))
+    (defer (child/RunResult::free allocator (mut output)))
+    (match (fs/write-file allocator "build/boot.ll" (.stdout output))
+      (Err [error] (fail-with "build/boot.ll" error))
+      (Ok [_] (do)))))
+
+(defn compile-driver [(source (slice u8)) (object (slice u8))] (-> void)
+  (execute "/opt/homebrew/opt/llvm/bin/clang"
+           ["-target"
+            "x86_64-unknown-uefi"
+            "-Idrivers/linux/virtgpu/include"
+            "-ffreestanding"
+            "-fno-builtin"
+            "-fno-strict-aliasing"
+            "-Wno-pointer-sign"
+            "-O2"
+            "-c"
+            source
+            "-o"
+            object]))
+
+(defn write-build-input! [(path (slice u8)) (bytes (slice u8))] (-> void)
+  (match (fs/write-file (alloc/malloc-allocator) path bytes)
+    (Err [error] (fail-with path error))
+    (Ok [_] (do))))
+
+(defn compile-firmware [(path (slice u8))] (-> void)
+  (let [allocator (alloc/malloc-allocator)
+        (mut image) (zeroed (slice u8))]
+    (when (!= path "")
+      (match (fs/read-file allocator path)
+        (Err [error] (fail-with path error))
+        (Ok [bytes]
+            (when (not (mediatek/valid-image? bytes))
+              (fail "Invalid MediaTek Bluetooth firmware image"))
+            (set! image bytes))))
+    ; The binary is linked into the EFI image as read-only data, with an
+    ; empty range for builds that don't supply a Bluetooth firmware asset.
+    (write-build-input! "build/embedded-mt7925.bin" image)
+    (write-build-input! "build/embedded-mt7925.s"
+                        ".text\n.globl coil_mt7925_data\ncoil_mt7925_data:\nleaq coil_mt7925_payload(%rip), %rax\nretq\n.globl coil_mt7925_size\ncoil_mt7925_size:\nmovl $(coil_mt7925_end-coil_mt7925_payload), %eax\nretq\n.section .rdata,\"dr\"\n.p2align 4\ncoil_mt7925_payload:\n.incbin \"build/embedded-mt7925.bin\"\ncoil_mt7925_end:\n")
+    (execute "/opt/homebrew/opt/llvm/bin/clang"
+             ["-target"
+              "x86_64-unknown-uefi"
+              "-c"
+              "build/embedded-mt7925.s"
+              "-o"
+              "build/embedded-mt7925.obj"])))
+
+(defn join [(first (slice u8)) (second (slice u8)) (third (slice u8))]
+  (-> (slice u8))
+  (match (str/concat3 (alloc/malloc-allocator) first second third)
+    (Some [text] text)
+    (None [] (fail "Out of memory joining strings"))))
+
+(defn compile-gfx11-firmware [(directory (slice u8))] (-> void)
+  (let [allocator (alloc/malloc-allocator)
+        names (: ["pfp" "me" "mec" "rlc" "imu" "mes_2" "mes1"] (slice (slice u8)))]
+    (for name names
+      (let [output
+              (match (str/concat3 allocator "build/embedded-gfx11-" name ".bin")
+                (Some [path] path)
+                (None [] (fail "Unable to build AMDGPU firmware path")))]
+        (if (= directory "")
+            (write-build-input! output (zeroed (slice u8)))
+            (let [filename
+                    (match (str/concat3 allocator "/gc_11_5_1_" name ".bin")
+                      (Some [path] path)
+                      (None [] (fail "Unable to build AMDGPU firmware path")))
+                  input
+                    (match (str/concat allocator directory filename)
+                      (Some [path] path)
+                      (None [] (fail "Unable to build AMDGPU firmware path")))]
+              (match (fs/read-file allocator input)
+                (Err [error] (fail-with input error))
+                (Ok [bytes]
+                    (when (not (amd/valid-gfx1151-file? name bytes))
+                      (fail-with "Invalid GFX11 firmware" input))
+                    (write-build-input! output bytes)))))))
+    (for name PSP-TOC-REVISIONS
+      (let [input (join directory "/psp_14_0_" (join name "_toc.bin" ""))
+            output (join "build/embedded-gfx11-toc-" name ".bin")]
+        (if (or (= directory "")
+                (match (fs/exists? allocator input)
+                  (Ok [found] (not found))
+                  (Err [error] (fail-with input error))))
+            (write-build-input! output (zeroed (slice u8)))
+            (match (fs/read-file allocator input)
+              (Err [error] (fail-with input error))
+              (Ok [bytes]
+                (when (= (len (amd/toc-payload bytes)) 0)
+                  (fail-with "Invalid PSP TOC firmware" input))
+                (write-build-input! output bytes))))))
+    (let [output "build/embedded-sdma611.bin"
+          input (join directory "/sdma_6_1_1.bin" "")]
+      (if (= directory "")
+          (write-build-input! output (zeroed (slice u8)))
+          (match (fs/read-file allocator input)
+            (Err [error] (fail-with input error))
+            (Ok [bytes]
+              (match (amd/sdma-part bytes false)
+                (None [] (fail-with "Invalid SDMA 6.1.1 firmware" input))
+                (Some [_] (write-build-input! output bytes)))))))
+    (write-build-input! "build/embedded-gfx11.s"
+                        "    .text\n    .globl coil_gfx11_firmware_address\ncoil_gfx11_firmware_address:\n    leaq gfx11_offsets(%rip), %rax\n    movl %ecx, %ecx\n    movslq (%rax,%rcx,4), %rdx\n    addq %rdx, %rax\n    retq\n    .globl coil_gfx11_firmware_size\ncoil_gfx11_firmware_size:\n    leaq gfx11_sizes(%rip), %rax\n    movl %ecx, %ecx\n    movl (%rax,%rcx,4), %eax\n    retq\n    .section .rdata,\"dr\"\n    .p2align 4\ngfx11_offsets:\n    .long gfx11_pfp-gfx11_offsets, gfx11_me-gfx11_offsets\n    .long gfx11_mec-gfx11_offsets, gfx11_rlc-gfx11_offsets\n    .long toc0-gfx11_offsets, toc1-gfx11_offsets, toc4-gfx11_offsets\n    .long gfx11_imu-gfx11_offsets\n    .long gfx11_mes-gfx11_offsets, gfx11_kiq-gfx11_offsets\n    .long sdma611-gfx11_offsets\ngfx11_sizes:\n    .long gfx11_pfp_end-gfx11_pfp, gfx11_me_end-gfx11_me\n    .long gfx11_mec_end-gfx11_mec, gfx11_rlc_end-gfx11_rlc\n    .long toc0_end-toc0, toc1_end-toc1, toc4_end-toc4\n    .long gfx11_imu_end-gfx11_imu\n    .long gfx11_mes_end-gfx11_mes, gfx11_kiq_end-gfx11_kiq\n    .long sdma611_end-sdma611\n.p2align 4\ngfx11_pfp:\n    .incbin \"build/embedded-gfx11-pfp.bin\"\ngfx11_pfp_end:\n.p2align 4\ngfx11_me:\n    .incbin \"build/embedded-gfx11-me.bin\"\ngfx11_me_end:\n.p2align 4\ngfx11_mec:\n    .incbin \"build/embedded-gfx11-mec.bin\"\ngfx11_mec_end:\n.p2align 4\ngfx11_rlc:\n    .incbin \"build/embedded-gfx11-rlc.bin\"\ngfx11_rlc_end:\n.p2align 4\ntoc0:\n    .incbin \"build/embedded-gfx11-toc-0.bin\"\ntoc0_end:\n.p2align 4\ntoc1:\n    .incbin \"build/embedded-gfx11-toc-1.bin\"\ntoc1_end:\n.p2align 4\ntoc4:\n    .incbin \"build/embedded-gfx11-toc-4.bin\"\ntoc4_end:\n.p2align 4\ngfx11_imu:\n    .incbin \"build/embedded-gfx11-imu.bin\"\ngfx11_imu_end:\n.p2align 4\ngfx11_mes:\n    .incbin \"build/embedded-gfx11-mes_2.bin\"\ngfx11_mes_end:\n.p2align 4\ngfx11_kiq:\n    .incbin \"build/embedded-gfx11-mes1.bin\"\ngfx11_kiq_end:\n.p2align 4\nsdma611:\n    .incbin \"build/embedded-sdma611.bin\"\nsdma611_end:\n")
+    (execute "/opt/homebrew/opt/llvm/bin/clang"
+             ["-target"
+              "x86_64-unknown-uefi"
+              "-c"
+              "build/embedded-gfx11.s"
+              "-o"
+              "build/embedded-gfx11.obj"])))
+
+(defn shader-resource [(metadata (slice u8))] (-> u32)
+  (match (find metadata "11794:")
+    (None [] (fail "AMDGPU compiler omitted COMPUTE_PGM_RSRC1"))
+    (Some [position]
+      (let [start (+ position 6)
+            text (slice::new (index (slice::data metadata) start) (- (len metadata) start))]
+        (match (find text "\n")
+          (None [] (fail "Invalid AMDGPU resource metadata"))
+          (Some [end]
+            (match (str/parse-int (str/trim (slice::new (slice::data text) end)))
+              (None [] (fail "Invalid AMDGPU resource register value"))
+              (Some [value]
+                (if (and (> value 0) (<= value 0xffffffff))
+                    (cast u32 value)
+                    (fail "AMDGPU resource register is out of range"))))))))))
+
+(defn retarget-shader! [] (-> void)
+  (let [allocator (alloc/malloc-allocator)
+        optimized (match (fs/read-file allocator "build/gfx-cube-flat.ll")
+                     (Err [error] (fail-with "Reading optimized shader IR" error))
+                     (Ok [bytes] bytes))]
+    (match (find optimized "target triple =")
+      (None [] (fail "Optimized shader IR has no target triple"))
+      (Some [position]
+        (let [header (slice::new (index (slice::data optimized) position)
+                                 (- (len optimized) position))]
+          (match (find header "\n")
+            (None [] (fail "Optimized shader IR has an incomplete target header"))
+            (Some [end]
+              ; Keep the optimized scalar IR and let llc supply the AMDGPU layout.
+              (let [body (slice::new (index (slice::data header) end) (- (len header) end))]
+                (match (str/concat allocator "target triple = \"amdgcn-amd-amdpal\"\n" body)
+                  (None [] (fail "Unable to retarget Radeon shader IR"))
+                  (Some [code] (write-build-input! "build/gfx-cube-amdgpu.ll" code)))))))))))
+
+(defn compile-radeon-cube [] (-> void)
+  (let [allocator (alloc/malloc-allocator)
+        (mut ir) (zeroed child/RunResult)
+        (mut symbols) (zeroed child/RunResult)
+        (mut info) (zeroed child/RunResult)
+        (mut relocs) (zeroed child/RunResult)]
+    (capture! "coil" ["emit-ir" "src/gfx_cube_shader.coil" "--target" "x86_64-unknown-none" "--release"]
+              (mut ir) (* 8 1024 1024))
+    (defer (child/RunResult::free allocator (mut ir)))
+    ; Optimize on the source target to remove stack temporaries, then use
+    ; LLVM's AMDGPU backend for the scalar Coil program and the shader ABI.
+    (let [shader (match (str/concat allocator (.stdout ir) "\n; Hardware provides the output pointer and packed yaw in three user SGPRs, followed by group X and Y.\n; GFX11 packs the work-item coordinates into v0 in ten-bit fields.\ndefine amdgpu_cs void @coil_cube(i64 inreg %pixels, i32 inreg %yaw, i32 inreg %gx, i32 inreg %gy, i32 %local) \"amdgpu-flat-work-group-size\"=\"64,64\" {\nentry:\n  %tx = and i32 %local, 1023\n  %packed_y = lshr i32 %local, 10\n  %ty = and i32 %packed_y, 1023\n  %ox = shl i32 %gx, 3\n  %oy = shl i32 %gy, 3\n  %x = add i32 %ox, %tx\n  %y = add i32 %oy, %ty\n  %row = shl i32 %y, 7\n  %at = add i32 %row, %x\n  %color = call i32 @gfx-cube-shader.pixel-view(i32 %x, i32 %y, i32 %yaw)\n  %base = inttoptr i64 %pixels to ptr addrspace(1)\n  %dst = getelementptr i32, ptr addrspace(1) %base, i32 %at\n  store i32 %color, ptr addrspace(1) %dst, align 4\n  ret void\n}\n")
+                   (None [] (fail "Unable to assemble Radeon shader IR"))
+                   (Some [bytes] bytes))]
+      (write-build-input! "build/gfx-cube-combined.ll" shader))
+    (execute "/opt/homebrew/opt/llvm/bin/opt"
+             ["-passes=internalize,globaldce,default<O3>" "-internalize-public-api-list=coil_cube"
+              "-S" "build/gfx-cube-combined.ll" "-o" "build/gfx-cube-flat.ll"])
+    (retarget-shader!)
+    (execute "/opt/homebrew/opt/llvm/bin/llc"
+             ["-mtriple=amdgcn-amd-amdpal" "-mcpu=gfx1151" "-O3" "-filetype=obj"
+              "build/gfx-cube-amdgpu.ll" "-o" "build/gfx-cube.o"])
+    (capture! "/opt/homebrew/opt/llvm/bin/llvm-nm" ["--defined-only" "build/gfx-cube.o"]
+              (mut symbols) 4096)
+    (defer (child/RunResult::free allocator (mut symbols)))
+    (when (!= (str/trim (.stdout symbols)) "0000000000000000 T coil_cube")
+      (fail "Radeon shader must have exactly one entry at the beginning of .text"))
+    (capture! "/opt/homebrew/opt/llvm/bin/llvm-readobj" ["--relocations" "build/gfx-cube.o"]
+              (mut relocs) 4096)
+    (defer (child/RunResult::free allocator (mut relocs)))
+    (match (find (.stdout relocs) "Relocations [\n]")
+      (None [] (fail "Radeon shader has unresolved relocations"))
+      (Some [_] (do)))
+    (capture! "/opt/homebrew/opt/llvm/bin/llvm-readobj" ["--notes" "build/gfx-cube.o"]
+              (mut info) 16384)
+    (defer (child/RunResult::free allocator (mut info)))
+    (match (find (.stdout info) ".scratch_memory_size: 0\n")
+      (None [] (fail "Radeon shader unexpectedly requires scratch memory"))
+      (Some [_] (do)))
+    (let [(mut resource) (shader-resource (.stdout info))]
+      (write-build-input! "build/gfx-cube-rsrc1.bin"
+                          (slice::new (cast (ptr u8) (mut resource)) 4)))
+    (execute "/opt/homebrew/opt/llvm/bin/llvm-objcopy"
+             ["--dump-section" ".text=build/gfx-cube.bin" "build/gfx-cube.o"])
+    (write-build-input! "build/gfx-cube-coff.s" "    .text\n    .globl coil_radeon_cube_code\ncoil_radeon_cube_code:\n    leaq cube_code(%rip), %rax\n    retq\n    .globl coil_radeon_cube_size\ncoil_radeon_cube_size:\n    movl $(cube_end-cube_code), %eax\n    retq\n    .globl coil_radeon_cube_rsrc1\ncoil_radeon_cube_rsrc1:\n    movl cube_rsrc1(%rip), %eax\n    retq\n    .section .rdata,\"dr\"\n    .p2align 4\ncube_rsrc1:\n    .incbin \"build/gfx-cube-rsrc1.bin\"\n    .p2align 4\ncube_code:\n    .incbin \"build/gfx-cube.bin\"\ncube_end:\n")
+    (execute "/opt/homebrew/opt/llvm/bin/clang"
+             ["-target" "x86_64-unknown-uefi" "-c" "build/gfx-cube-coff.s"
+              "-o" "build/gfx-cube-coff.obj"])))
+
+(defn compile-p256 [] (-> void)
+  (execute "/opt/homebrew/opt/llvm/bin/clang"
+           ["-target"
+            "x86_64-unknown-uefi"
+            "-ffreestanding"
+            "-fno-builtin"
+            "-U_WIN32"
+            "-U_WIN64"
+            "-DuECC_SUPPORTS_secp160r1=0"
+            "-DuECC_SUPPORTS_secp192r1=0"
+            "-DuECC_SUPPORTS_secp224r1=0"
+            "-DuECC_SUPPORTS_secp256k1=0"
+            "-DuECC_SUPPORT_COMPRESSED_POINT=0"
+            "-O2"
+            "-c"
+            "drivers/crypto/micro-ecc/uECC.c"
+            "-o"
+            "build/micro-ecc.obj"]))
+
+(defn build-image [(firmware-path (slice u8)) (gfx11-directory (slice u8))]
+  (-> void)
+  (execute "mkdir" ["-p" EFI-DIR])
+  (emit-ir)
+  (compile-firmware firmware-path)
+  (compile-gfx11-firmware gfx11-directory)
+  (compile-radeon-cube)
+  (compile-p256)
+  (compile-driver "drivers/linux/amdgpu/driver.c" "build/linux-gfx11.obj")
+  (compile-driver "drivers/linux/ne2k/driver.c" "build/linux-ne2k.obj")
+  (compile-driver "drivers/linux/ne2k/upstream/8390.c" "build/linux-8390.obj")
+  (compile-driver "drivers/linux/bochs/driver.c" "build/linux-bochs.obj")
+  (compile-driver "drivers/linux/cirrus/driver.c" "build/linux-cirrus.obj")
+  (compile-driver "drivers/linux/virtgpu/driver.c" "build/linux-virtgpu.obj")
+  ; Keep only the firmware entry and its dependencies before lowering to COFF.
+  (execute "/opt/homebrew/opt/llvm/bin/opt"
+           ["-passes=internalize,globaldce"
+            "-internalize-public-api-list=efi_main,coil_ioremap,coil_iounmap"
+            "build/boot.ll"
+            "-o"
+            "build/boot.bc"])
+  (execute "/opt/homebrew/opt/llvm/bin/clang"
+           ["-target"
+            "x86_64-unknown-uefi"
+            "-Wno-override-module"
+            "-x"
+            "ir"
+            "-O2"
+            "-c"
+            "build/boot.bc"
+            "-o"
+            "build/boot.obj"])
+  (execute "lld-link"
+           ["/subsystem:efi_application"
+            "/entry:efi_main"
+            "/nodefaultlib"
+            "/out:build/esp/EFI/BOOT/BOOTX64.EFI"
+            "build/boot.obj"
+            "build/embedded-mt7925.obj"
+            "build/embedded-gfx11.obj"
+            "build/gfx-cube-coff.obj"
+            "build/micro-ecc.obj"
+            "build/linux-gfx11.obj"
+            "build/linux-ne2k.obj"
+            "build/linux-8390.obj"
+            "build/linux-bochs.obj"
+            "build/linux-cirrus.obj"
+            "build/linux-virtgpu.obj"]))
+
+(defn check-framework-tocs! [(directory (slice u8))] (-> void)
+  (let [allocator (alloc/malloc-allocator)]
+    (for revision PSP-TOC-REVISIONS
+      (let [filename (join directory "/psp_14_0_" (join revision "_toc.bin" ""))]
+        (match (fs/exists? allocator filename)
+          (Err [error] (fail-with filename error))
+          (Ok [present]
+            (when (not present) (fail-with "Missing Framework PSP firmware" filename))))))))
+
+(defn build-usb! [] (-> void)
+  (let [allocator (alloc/malloc-allocator)
+        disk (cast (ptr u8) (primitive/alloc-static (array u8 100663296)))
+        (mut disk-guid) (zeroed child/RunResult)
+        (mut partition-guid) (zeroed child/RunResult)
+        (mut temporary) (zeroed child/RunResult)
+        (mut readback) (zeroed child/RunResult)]
+    (capture! "uuidgen" [] (mut disk-guid) 64)
+    (defer (child/RunResult::free allocator (mut disk-guid)))
+    (capture! "uuidgen" [] (mut partition-guid) 64)
+    (defer (child/RunResult::free allocator (mut partition-guid)))
+    (when (not (usb/initialize-gpt! disk
+                                    (str/trim (.stdout disk-guid))
+                                    (str/trim (.stdout partition-guid))))
+      (fail "Unable to encode USB GPT identifiers"))
+    (capture! "mktemp" ["build/coil-framework-usb.XXXXXX"] (mut temporary) 128)
+    (defer (child/RunResult::free allocator (mut temporary)))
+    (let [path (str/trim (.stdout temporary))
+          volume (join path "@@" "1048576")
+          executable "build/esp/EFI/BOOT/BOOTX64.EFI"
+          output "build/coil-framework-usb.img"]
+      (let [partition (join path ".fat" "")
+            offset (* usb/PARTITION-START 512)
+            bytes (* usb/PARTITION-SECTORS 512)
+            content (index disk offset)]
+        (defer (execute "rm" ["-f" partition]))
+        (write-build-input! partition (slice::new content bytes))
+        (execute "mkfs.fat" ["-F" "32" "-S" "512" "-h" "2048" partition])
+        (execute "mmd" ["-i" partition "::EFI" "::EFI/BOOT"])
+        (execute "mcopy" ["-i" partition executable "::EFI/BOOT/BOOTX64.EFI"])
+        (match (fs/read-file allocator partition)
+          (Err [error] (fail-with partition error))
+          (Ok [formatted]
+            (defer (alloc/free [u8] allocator formatted))
+            (when (!= (len formatted) bytes)
+              (fail "Formatted EFI partition size differs from GPT"))
+            (for i (range 0 bytes)
+              (store! (index content i) (get formatted i))))))
+      (write-build-input! path (slice::new disk usb/IMAGE-BYTES))
+      (capture! "mtype" ["-i" volume "::EFI/BOOT/BOOTX64.EFI"] (mut readback) (* 16 1024 1024))
+      (defer (child/RunResult::free allocator (mut readback)))
+      (match (fs/read-file allocator executable)
+        (Err [error] (fail-with executable error))
+        (Ok [image]
+          (defer (alloc/free [u8] allocator image))
+          (when (!= image (.stdout readback))
+            (fail "USB EFI executable failed readback"))))
+      (match (fs/rename-file allocator path output)
+        (Err [error] (fail-with output error))
+        (Ok [_] (println "Created build/coil-framework-usb.img"))))))
+
+(defn launch [(linux-driver bool) (show-display bool) (use-blitter bool)]
+  (-> void)
+  (let [allocator (alloc/malloc-allocator)
+        (mut arguments) (ArrayList::new [(slice u8)] allocator)
+        variables
+          (cond linux-driver "build/linux-uefi-vars.fd"
+                use-blitter "build/blit-uefi-vars.fd"
+                show-display "build/gpu-uefi-vars.fd"
+                :else "build/uefi-vars.fd")
+        variables-drive
+          (cond linux-driver
+                  "if=pflash,format=raw,unit=1,file=build/linux-uefi-vars.fd"
+                use-blitter
+                  "if=pflash,format=raw,unit=1,file=build/blit-uefi-vars.fd"
+                show-display
+                  "if=pflash,format=raw,unit=1,file=build/gpu-uefi-vars.fd"
+                :else "if=pflash,format=raw,unit=1,file=build/uefi-vars.fd")
+        network-device
+          (if linux-driver
+              "ne2k_pci,netdev=internet"
+              "virtio-net-pci-non-transitional,netdev=internet")]
+    (defer (ArrayList::free! (mut arguments)))
+    (match (fs/exists? allocator variables)
+      (Err [error] (fail-with variables error))
+      (Ok [present]
+          (when (not present)
+            (execute "cp"
+                     ["/opt/homebrew/share/qemu/edk2-i386-vars.fd"
+                      variables]))))
+    (for argument (: ["-machine"
+                      "q35"
+                      "-accel"
+                      "tcg"
+                      "-m"
+                      "256M"
+                      "-drive"
+                      "if=pflash,format=raw,unit=0,readonly=on,file=/opt/homebrew/share/qemu/edk2-x86_64-code.fd"
+                      "-drive"
+                      variables-drive
+                      "-drive"
+                      "format=raw,file=fat:rw:build/esp"
+                      "-netdev"
+                      "user,id=internet"
+                      "-device"
+                      network-device]
+                     (slice (slice u8)))
+      (push! (mut arguments) argument))
+    (when use-blitter
+      (push! (mut arguments) "-vga")
+      (push! (mut arguments) "cirrus"))
+    (if (<= (args/count) 2)
+        (for argument (: ["-display"
+                          (if show-display "cocoa" "none")
+                          "-serial"
+                          "mon:stdio"]
+                         (slice (slice u8)))
+          (push! (mut arguments) argument))
+        (for i (range 2 (args/count))
+          (push! (mut arguments) (args/nth i))))
+    (execute "qemu-system-x86_64" (ArrayList::slice arguments))))
+
+(defn ascii-alphanumeric? [(value u8)] (-> bool)
+  (or (and (>= value 48) (<= value 57))
+      (and (>= value 65) (<= value 90))
+      (and (>= value 97) (<= value 122))))
+
+(defn valid-host? [(host (slice u8))] (-> bool)
+  (block :valid
+    (when (or (= (len host) 0) (= (get host 0) 45)) (return-from :valid false))
+    (for value host
+      (when (not (or (ascii-alphanumeric? value)
+                     (= value 45)
+                     (= value 46)
+                     (= value 95)
+                     (= value 64)))
+        (return-from :valid false)))
+    true))
+
+(defn valid-remote-directory? [(path (slice u8))] (-> bool)
+  (block :valid
+    (when (not (and (= (len path) 24) (str/starts-with path "/tmp/coil-virgl.")))
+      (return-from :valid false))
+    (for i (range 16 24)
+      (when (not (ascii-alphanumeric? (get path i))) (return-from :valid false)))
+    true))
+
+(defn launch-virgl [(host (slice u8))] (-> void)
+  (let [allocator (alloc/malloc-allocator)
+        (mut output) (zeroed child/RunResult)]
+    (capture! "ssh"
+              ["-o"
+               "BatchMode=yes"
+               host
+               "set -eu; run=$(mktemp -d /tmp/coil-virgl.XXXXXXXX); mkdir -p \"$run/esp/EFI/BOOT\"; printf '%s\\n' \"$run\""]
+              (mut output)
+              4096)
+    (defer (child/RunResult::free allocator (mut output)))
+    (let [path (str/trim (.stdout output))]
+      (when (not (valid-remote-directory? path))
+        (fail "The Linux host returned an unexpected staging path"))
+      (let [host-path (join host ":" path)
+            destination (join host-path "/esp/EFI/BOOT/" "")
+            forwarding (join "127.0.0.1:5909:" path "/vnc.sock")
+            ready
+              (join "for delay in 1 2 3 4 5 6 7 8 9 10; do test -S "
+                    path
+                    "/vnc.sock && exit 0; sleep 1; done; exit 1")
+            command
+              (join "set -eu; run="
+                    path
+                    "
+trap 'rm -r -- \"$run\"' EXIT
+cd \"$run\"
+cp /usr/share/OVMF/OVMF_VARS_4M.fd vars.fd
+GALLIUM_DRIVER=radeonsi qemu-system-x86_64 -machine q35 -accel kvm -cpu host -m 256M -drive if=pflash,format=raw,unit=0,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd -drive if=pflash,format=raw,unit=1,file=vars.fd -drive format=raw,file=fat:rw:esp -netdev user,id=internet -device virtio-net-pci-non-transitional,netdev=internet -device virtio-gpu-gl-pci -display egl-headless,rendernode=/dev/dri/renderD128 -object secret,id=demo-vnc,data=coilgpu -vnc unix:vnc.sock,password-secret=demo-vnc -serial mon:stdio -no-reboot")]
+        (defer (alloc/free [u8] allocator host-path))
+        (defer (alloc/free [u8] allocator destination))
+        (defer (alloc/free [u8] allocator forwarding))
+        (defer (alloc/free [u8] allocator ready))
+        (defer (alloc/free [u8] allocator command))
+        (execute "scp"
+                 ["-q"
+                  "-o"
+                  "BatchMode=yes"
+                  "build/esp/EFI/BOOT/BOOTX64.EFI"
+                  destination])
+        (let [(mut process) (zeroed child/Child)
+              (mut viewer) (zeroed child/Child)]
+          (spawn! (mut process)
+                  "ssh"
+                  ["-tt"
+                   "-o"
+                   "BatchMode=yes"
+                   "-o"
+                   "ExitOnForwardFailure=yes"
+                   "-L"
+                   forwarding
+                   host
+                   command])
+          ; A separate non-interactive connection waits for QEMU's private socket.
+          (spawn! (mut viewer)
+                  "ssh"
+                  ["-o" "BatchMode=yes" "-o" "ConnectTimeout=5" host ready])
+          (match (child/Child::wait (mut viewer))
+            (Ok [status]
+                (child/Child::close (mut viewer))
+                (match status
+                  (child/Exited [code]
+                                (if (= code 0)
+                                    (do
+                                      (println "Screen Sharing demo password: coilgpu")
+                                      (execute "open" ["vnc://127.0.0.1:5909"]))
+                                    (io/print-str (io/stderr)
+                                                  "QEMU graphics socket did not appear.\n")))
+                  (child/Signaled [_] (do))))
+            (Err [error]
+                 (fmt (io/stderr) "Unable to check graphics socket: {}\n" error)))
+          (wait! (mut process) "ssh"))))))
+
+(defn build-live-probe [(source (slice u8)) (destination (slice u8))] (-> void)
+  (let [allocator (alloc/malloc-allocator)
+        (mut ir) (zeroed child/RunResult)
+        (mut symbols) (zeroed child/RunResult)
+        (mut relocations) (zeroed child/RunResult)]
+    (execute "mkdir" ["-p" "build"])
+    (capture! "coil" ["emit-ir" source "--target" "x86_64-unknown-none" "--release"]
+              (mut ir) (* 16 1024 1024))
+    (defer (child/RunResult::free allocator (mut ir)))
+    (write-build-input! "build/live-probe.ll" (.stdout ir))
+    (execute "/opt/homebrew/opt/llvm/bin/opt"
+             ["-passes=internalize,globaldce" "-internalize-public-api-list=coil_live_entry"
+              "build/live-probe.ll" "-o" "build/live-probe.bc"])
+    (execute "/opt/homebrew/opt/llvm/bin/clang"
+             ["--target=x86_64-unknown-uefi" "-Wno-override-module"
+              "-O2" "-c" "build/live-probe.bc" "-o" "build/live-probe.obj"])
+    (capture! "/opt/homebrew/opt/llvm/bin/llvm-nm" ["--extern-only" "build/live-probe.obj"]
+              (mut symbols) 4096)
+    (defer (child/RunResult::free allocator (mut symbols)))
+    (when (!= (str/trim (.stdout symbols)) "00000000 T coil_live_entry")
+      (fail "Live probe must have exactly one entry at the beginning of .text"))
+    (capture! "/opt/homebrew/opt/llvm/bin/llvm-readobj" ["--relocations" "build/live-probe.obj"]
+              (mut relocations) 4096)
+    (defer (child/RunResult::free allocator (mut relocations)))
+    (match (find (.stdout relocations) "Relocations [\n]")
+      (None [] (fail "Live probe must be self-contained and have no relocations"))
+      (Some [_] (do)))
+    (execute "/opt/homebrew/opt/llvm/bin/llvm-objcopy"
+             ["--dump-section" (join ".text=" destination "") "build/live-probe.obj"])))
+
+(defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (args/init! argc argv)
+  (let [command (if (> (args/count) 1) (args/nth 1) "run")]
+    (cond (= command "usb")
+            (do
+              (when (or (!= (args/count) 4) (= (args/nth 2) "") (= (args/nth 3) ""))
+                (fail "Usage: coil run -- usb MT7925_IMAGE GFX11_DIRECTORY"))
+              (check-framework-tocs! (args/nth 3))
+              (build-image (args/nth 2) (args/nth 3))
+              (build-usb!))
+          (= command "live-probe")
+            (do
+              (when (!= (args/count) 4)
+                (fail "Usage: coil run -- live-probe SOURCE OUTPUT"))
+              (build-live-probe (args/nth 2) (args/nth 3)))
+          (= command "boot")
+            (do
+              (when (> (args/count) 4)
+                (fail "Usage: coil run -- boot [MT7925 firmware] [GFX11 firmware directory]"))
+              (build-image (if (>= (args/count) 3) (args/nth 2) "")
+                           (if (= (args/count) 4) (args/nth 3) "")))
+          (= command "virgl")
+            (let [host (args/nth 2)]
+              (when (or (!= (args/count) 3) (not (valid-host? host)))
+                (fail "Usage: coil run -- virgl HOST"))
+              (build-image "" "")
+              (launch-virgl host))
+          (or (= command "run")
+              (= command "linux")
+              (= command "gpu")
+              (= command "blit"))
+            (do
+              (build-image "" "")
+              (launch (= command "linux")
+                      (or (= command "gpu") (= command "blit"))
+                      (= command "blit")))
+          :else
+            (fail "Usage: coil run -- virgl HOST or coil run -- live-probe SOURCE OUTPUT or coil run -- {boot|usb|run|linux|gpu|blit} [QEMU arguments]")))
+  0)

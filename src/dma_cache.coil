@@ -1,0 +1,47 @@
+(module dma-cache)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as primitive)
+
+(export synchronize!)
+
+(defcc cache-query :params [] :ret rax :clobber [rax rcx rdx] :lower (cc/Lowering/Shim))
+
+(defn line-bytes :cc cache-query :inline (Always) [] (-> u64)
+  (primitive/machine-code (X86_64)
+    0x53                           ; push rbx
+    0xb8 1 0 0 0                   ; mov eax, 1
+    0x0f 0xa2                      ; cpuid
+    0x89 0xd8                      ; mov eax, ebx
+    0xc1 0xe8 8                    ; shr eax, 8
+    0x25 0xff 0 0 0                ; and eax, 255
+    0xc1 0xe0 3                    ; shl eax, 3
+    0x31 0xc9                      ; xor ecx, ecx
+    0xf7 0xc2 0x00 0x00 0x08 0x00 ; test edx, CLFSH
+    0x0f 0x44 0xc1                 ; cmovz eax, ecx
+    0x5b))                         ; pop rbx
+
+(defcc flush-address :params [rdx] :clobber [] :lower (cc/Lowering/Shim))
+
+(defn flush-line! :cc flush-address :inline (Always) [(address u64)] (-> void)
+  (primitive/machine-code (X86_64) 0x0f 0xae 0x3a)) ; clflush [rdx]
+
+(defn fence! [] (-> void)
+  (primitive/machine-code (X86_64) 0x0f 0xae 0xf0)) ; mfence
+
+(defn synchronize! [(address u64) (bytes u64)] (-> void)
+  (let [cached (primitive/alloc-static u64)
+        saved (load cached)
+        line (if (= saved 0)
+                 (let [size (line-bytes)
+                       known (if (= size 0) 1 size)]
+                   (store! cached known)
+                   known)
+                 saved)]
+    (when (and (> line 1) (> bytes 0))
+      (fence!)
+      (let [last (+ address (- bytes 1))
+            (mut cursor) (- address (% address line))]
+        (while (<= cursor last)
+          (flush-line! cursor)
+          (set! cursor (+ cursor line)))))
+    (fence!)))

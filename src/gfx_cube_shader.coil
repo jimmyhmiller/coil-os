@@ -1,0 +1,85 @@
+(module gfx-cube-shader)
+
+(export pixel pixel-view yaw verify! FRAMES-PER-TURN)
+
+(const FRAMES-PER-TURN (: 120 u32))
+
+(defstruct Span [(first f32) (last f32)])
+
+(defn lesser :inline (Always) [(a f32) (b f32)] (-> f32) (if (< a b) a b))
+(defn greater :inline (Always) [(a f32) (b f32)] (-> f32) (if (> a b) a b))
+
+(defn slab :inline (Always) [(origin f32) (direction f32)] (-> Span)
+  (if (and (> direction (: -0.000001 f32)) (< direction (: 0.000001 f32)))
+      (if (and (>= origin (: -1.0 f32)) (<= origin (: 1.0 f32)))
+          (Span :first (: -1000000.0 f32) :last (: 1000000.0 f32))
+          (Span :first (: 1000000.0 f32) :last (: -1000000.0 f32)))
+      (let [a (/ (- (: -1.0 f32) origin) direction)
+            b (/ (- (: 1.0 f32) origin) direction)]
+        (Span :first (lesser a b) :last (greater a b)))))
+
+(defn sine [(phase u32)] (-> i32)
+  ; Q14 samples of one quadrant, reflected to cover 120 steps per turn.
+  (let [quarter (: [0 857 1713 2563 3406 4240 5063 5872
+                    6664 7438 8192 8923 9630 10311 10963 11585
+                    12176 12733 13255 13741 14189 14598 14968 15296
+                    15582 15826 16026 16182 16294 16362 16384] (slice i32))
+        step (% phase FRAMES-PER-TURN)
+        half (% step 60)
+        magnitude (get quarter (cast i64 (if (> half 30) (- 60 half) half)))]
+    (if (>= step 60) (- 0 magnitude) magnitude)))
+
+(defn yaw [(frame u32)] (-> u32)
+  ; Start at 36 degrees so the first frame shows three faces.
+  (let [phase (+ (% frame FRAMES-PER-TURN) 12)
+        sine-yaw (cast u32 (sine phase))
+        cosine-yaw (cast u32 (sine (+ phase 30)))]
+    (| (<< cosine-yaw 16) (& sine-yaw 0xffff))))
+
+; Perspective rays are rotated into the cube's local coordinate frame.
+; Use the face at the nearest hit so far faces are hidden, even without
+; a hardware depth buffer. Output is XRGB8888 for both render paths.
+(defn pixel-view :inline (Always) [(x u32) (y u32) (rotation u32)] (-> u32)
+  (let [sx (/ (- (+ (cast f32 x) (: 0.5 f32)) (: 64.0 f32)) (: 77.0 f32))
+        sy (/ (- (+ (cast f32 y) (: 0.5 f32)) (: 48.0 f32)) (: 77.0 f32))
+        cos-yaw (/ (cast f32 (cast i16 (>> rotation 16))) (: 16384.0 f32))
+        sin-yaw (/ (cast f32 (cast i16 rotation)) (: 16384.0 f32))
+        cos-pitch (: 0.906308 f32)
+        sin-pitch (: 0.422618 f32)
+        depth (+ cos-pitch (* sin-pitch sy))
+        dx (+ (* cos-yaw sx) (* sin-yaw depth))
+        dy (- (* cos-pitch sy) sin-pitch)
+        dz (- (* cos-yaw depth) (* sin-yaw sx))
+        horizontal (slab (* (: -3.8 f32) (* sin-yaw cos-pitch)) dx)
+        vertical (slab (* (: 3.8 f32) sin-pitch) dy)
+        distant (slab (* (: -3.8 f32) (* cos-yaw cos-pitch)) dz)
+        near (greater (.first horizontal) (greater (.first vertical) (.first distant)))
+        far (lesser (.last horizontal) (lesser (.last vertical) (.last distant)))]
+    (cond (or (< far near) (< far (: 0.0 f32))) 0x001b2938
+          (= near (.first horizontal)) (if (>= dx (: 0.0 f32)) 0x005fc8a8 0x00649fd0)
+          (= near (.first vertical)) 0x00a6edcf
+          :else (if (>= dz (: 0.0 f32)) 0x00287a7e 0x003b5696))))
+
+(defn pixel :inline (Always) [(x u32) (y u32)] (-> u32)
+  (pixel-view x y (yaw 0)))
+
+(defn verify! [] (-> bool)
+  (let [other (yaw 6)
+        (mut differences) 0 (mut side) 0 (mut top) 0 (mut front) 0 (mut background) 0]
+    (for y (range 0 96)
+      (for x (range 0 128)
+        (when (!= (pixel (cast u32 x) (cast u32 y))
+                  (pixel-view (cast u32 x) (cast u32 y) other))
+          (set! differences (+ differences 1)))
+        (case (pixel (cast u32 x) (cast u32 y))
+          0x005fc8a8 (set! side (+ side 1))
+          0x00a6edcf (set! top (+ top 1))
+          0x00287a7e (set! front (+ front 1))
+          0x001b2938 (set! background (+ background 1))
+          (do))))
+    (and (= (yaw 0) (yaw FRAMES-PER-TURN))
+         (= (yaw 18) 0x00004000) (= (yaw 48) 0xc0000000)
+         (= (yaw 78) 0x0000c000) (= (yaw 108) 0x40000000)
+         (> differences 100) (> side 100) (> top 100) (> front 100) (> background 4000)
+         (= (+ side top front background) 12288)
+         (= (pixel 0 0) 0x001b2938))))

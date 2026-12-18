@@ -1,0 +1,287 @@
+(module virtio-net)
+(import "coil.primitive" :as primitive)
+(import "pci" :as pci)
+(import "clock" :as clock)
+(import "packet-link" :as packet)
+
+(export Device initialize! bind-link!)
+
+; One descriptor per split ring. Each queue occupies one DMA page.
+(const AVAIL 16)
+
+(const USED 24)
+
+(const BUFFER 64)
+
+(const NET-HEADER 12)
+
+(const FRAME-LIMIT 1514)
+
+(defstruct Device
+  [(rx u64)
+   (tx u64)
+   (rx-notify u64)
+   (tx-notify u64)
+   (rx-seen u16)
+   (tx-seen u16)
+   (address (array u8 6))])
+
+(defn mmio8 [(address u64)] (-> u8)
+  (primitive/volatile-load u8 (cast (ptr u8) address)))
+
+(defn mmio16 [(address u64)] (-> u16)
+  (primitive/volatile-load u16 (cast (ptr u16) address)))
+
+(defn mmio32 [(address u64)] (-> u32)
+  (primitive/volatile-load u32 (cast (ptr u32) address)))
+
+(defn put8! [(address u64) (value u8)] (-> void)
+  (primitive/volatile-store! (cast (ptr u8) address) value))
+
+(defn put16! [(address u64) (value u16)] (-> void)
+  (primitive/volatile-store! (cast (ptr u16) address) value))
+
+(defn put32! [(address u64) (value u32)] (-> void)
+  (primitive/volatile-store! (cast (ptr u32) address) value))
+
+(defn put64! [(address u64) (value u64)] (-> void)
+  (put32! address (cast u32 value))
+  (put32! (+ address 4) (cast u32 (>> value 32))))
+
+(defn fence! [] (-> void)
+  (primitive/machine-code (X86_64) 0x0f 0xae 0xf0))  ; mfence
+
+(defn bar-address [(bus u32) (slot u32) (function u32) (bar u32)] (-> u64)
+  (if (> bar 5)
+      0
+      (let [reg (+ 16 (* bar 4))
+            low (pci/config-read bus slot function reg)
+            base (cast u64 (& low 0xfffffff0))]
+        (cond (!= (& low 1) 0) 0
+              (= (& low 6) 0) base
+              (and (= (& low 6) 4) (< bar 5))
+                (| base
+                   (<< (cast u64 (pci/config-read bus slot function (+ reg 4)))
+                       32))
+              :else 0))))
+
+(defn queue! [(common u64)
+              (notify u64)
+              (notify-length u32)
+              (multiplier u32)
+              (queue u16)
+              (page u64)] (-> u64)
+  (put16! (+ common 22) queue)
+  (if (or (= (mmio16 (+ common 24)) 0) (!= (mmio16 (+ common 28)) 0))
+      0
+      (let [offset (* (cast u64 (mmio16 (+ common 30))) (cast u64 multiplier))]
+        (if (or (> (+ offset 2) (cast u64 notify-length)) (!= (& offset 1) 0))
+            0
+            (do
+              (put16! (+ common 24) 1)
+              (put16! (+ common 26) 0xffff)
+              (put64! (+ common 32) page)
+              (put64! (+ common 40) (+ page AVAIL))
+              (put64! (+ common 48) (+ page USED))
+              (put16! (+ page AVAIL) 1)  ; suppress interrupts, the driver polls
+              (put16! (+ common 28) 1)
+              (+ notify offset))))))
+
+(defn queue-buffer! [(page u64)
+                     (notify u64)
+                     (queue u16)
+                     (flags u16)
+                     (length u32)] (-> void)
+  (put64! page (+ page BUFFER))
+  (put32! (+ page 8) length)
+  (put16! (+ page 12) flags)
+  (fence!)
+  (put16! (+ page AVAIL 2) (+ (mmio16 (+ page AVAIL 2)) 1))
+  (fence!)
+  (put16! notify queue))
+
+(defn reset! [(common u64)] (-> bool)
+  (put8! (+ common 20) 0)
+  (let [(mut polls) 100000]
+    (while (and (> polls 0) (!= (mmio8 (+ common 20)) 0))
+      (set! polls (- polls 1)))
+    (!= polls 0)))
+
+(defn negotiate! [(common u64)] (-> bool)
+  (put8! (+ common 20) 1)
+  (put8! (+ common 20) 3)
+  (put32! common 0)
+  (let [low (mmio32 (+ common 4))]
+    (put32! common 1)
+    (if (or (= (& low 32) 0) (= (& (mmio32 (+ common 4)) 1) 0))
+        false
+        (do
+          (put32! (+ common 8) 0)
+          (put32! (+ common 12) 32)  ; VIRTIO_NET_F_MAC
+          (put32! (+ common 8) 1)
+          (put32! (+ common 12) 1)  ; VIRTIO_F_VERSION_1
+          (put8! (+ common 20) 11)
+          (!= (& (mmio8 (+ common 20)) 8) 0)))))
+
+(defn initialize-function! [(device (ptr Device))
+                            (dma u64)
+                            (bus u32)
+                            (slot u32)
+                            (function u32)] (-> bool)
+  (block
+    :result
+      (let [(mut common) (: 0 u64)
+            (mut notify) (: 0 u64)
+            (mut config) (: 0 u64)
+            (mut notify-length) (: 0 u32)
+            (mut multiplier) (: 0 u32)
+            (mut offset) (& (pci/config-read bus slot function 0x34) 0xfc)
+            (mut remaining) 48]
+        (while (and (>= offset 0x40) (> remaining 0))
+          (let [header (pci/config-read bus slot function offset)
+                length (& (>> header 16) 0xff)
+                kind (>> header 24)]
+            (when (and (= (& header 0xff) 9)
+                       (>= length 16)
+                       (<= (+ offset length) 256))
+              (let [bar
+                      (bar-address bus
+                                   slot
+                                   function
+                                   (& (pci/config-read bus
+                                                       slot
+                                                       function
+                                                       (+ offset 4))
+                                      0xff))
+                    start (pci/config-read bus slot function (+ offset 8))
+                    extent (pci/config-read bus slot function (+ offset 12))]
+                (when (!= bar 0)
+                  (let [address (+ bar (cast u64 start))]
+                    (cond (and (= kind 1)
+                               (= common 0)
+                               (>= extent 56)
+                               (= (& start 3) 0))
+                            (set! common address)
+                          (and (= kind 2)
+                               (= notify 0)
+                               (>= length 20)
+                               (>= extent 2))
+                            (do
+                              (set! notify address)
+                              (set! notify-length extent)
+                              (set! multiplier
+                                    (pci/config-read bus
+                                                     slot
+                                                     function
+                                                     (+ offset 16))))
+                          (and (= kind 4) (= config 0) (>= extent 6))
+                            (set! config address))))))
+            (set! offset (& (>> header 8) 0xfc)))
+          (set! remaining (- remaining 1)))
+        (when (or (= common 0) (= notify 0) (= config 0))
+          (return-from :result false))
+        ; Enable memory decoding and bus mastering and disable PCI INTx.
+        (pci/config-write! bus
+                           slot
+                           function
+                           4
+                           (| (& (pci/config-read bus slot function 4) 0xffff)
+                              0x406))
+        (when (not (reset! common)) (return-from :result false))
+        (when (not (negotiate! common))
+          (reset! common)
+          (return-from :result false))
+        (for i (range 0 8192) (put8! (+ dma (cast u64 i)) 0))
+        (let [rx-notify (queue! common notify notify-length multiplier 0 dma)
+              tx-notify
+                (queue! common notify notify-length multiplier 1 (+ dma 4096))]
+          (when (or (= rx-notify 0) (= tx-notify 0))
+            (reset! common)
+            (return-from :result false))
+          (set! (.rx device) dma)
+          (set! (.tx device) (+ dma 4096))
+          (set! (.rx-notify device) rx-notify)
+          (set! (.tx-notify device) tx-notify)
+          (for i (range 0 6)
+            (store! (index (cast (ptr u8) (field device address)) i)
+                    (mmio8 (+ config (cast u64 i)))))
+          (put8! (+ common 20) 15)
+          (release-receive! device)
+          true))))
+
+(defn initialize! [(device (ptr Device)) (dma u64)] (-> bool)
+  (let [(mut address) (zeroed pci/Address)]
+    (and (pci/find-device! 0x10411af4 (mut address))
+         (initialize-function! device
+                               dma
+                               (.bus address)
+                               (.slot address)
+                               (.function address)))))
+
+(defn mac [(device (ptr Device)) (i i64)] (-> u8)
+  (load (index (cast (ptr u8) (field device address)) i)))
+
+(defn release-receive! [(device (ptr Device))] (-> void)
+  (queue-buffer! (.rx device)
+                 (.rx-notify device)
+                 0
+                 2
+                 (cast u32 (+ NET-HEADER FRAME-LIMIT))))
+
+(defn receive! [(device (ptr Device)) (length (ptr i64))] (-> (ptr u8))
+  (let [page (.rx device)
+        seen (mmio16 (+ page USED 2))]
+    (if (= seen (.rx-seen device))
+        (cast (ptr u8) 0)
+        (do
+          (fence!)
+          (set! (.rx-seen device) seen)
+          (let [size (mmio32 (+ page USED 8))]
+            (if (or (< (cast i64 size) (+ NET-HEADER 14))
+                    (> (cast i64 size) (+ NET-HEADER FRAME-LIMIT)))
+                (do (release-receive! device) (cast (ptr u8) 0))
+                (do
+                  (store! length (- (cast i64 size) NET-HEADER))
+                  (cast (ptr u8) (+ page BUFFER NET-HEADER)))))))))
+
+(defn wait-tx! [(device (ptr Device))] (-> bool)
+  (let [until (clock/deadline 250)]
+    (while (and (!= (.tx-seen device) (mmio16 (+ (.tx device) USED 2)))
+                (not (clock/expired? until)))
+      (do))
+    (= (.tx-seen device) (mmio16 (+ (.tx device) USED 2)))))
+
+(defn transmit! [(device (ptr Device)) (bytes (ptr u8)) (length i64)] (-> bool)
+  (if (or (< length 14) (> length FRAME-LIMIT) (not (wait-tx! device)))
+      false
+      (let [page (.tx device)]
+        (for i (range 0 NET-HEADER) (put8! (+ page BUFFER (cast u64 i)) 0))
+        (for i (range 0 length)
+          (put8! (+ page BUFFER NET-HEADER (cast u64 i)) (load (index bytes i))))
+        (set! (.tx-seen device) (+ (.tx-seen device) 1))
+        (queue-buffer! page
+                       (.tx-notify device)
+                       1
+                       0
+                       (cast u32 (+ NET-HEADER length)))
+        true)))
+
+(defn link-transmit! [(context (ptr u8)) (frame (ptr u8)) (length i64)]
+  (-> bool)
+  (transmit! (cast (ptr Device) context) frame length))
+
+(defn link-receive! [(context (ptr u8)) (length (ptr i64))] (-> (ptr u8))
+  (receive! (cast (ptr Device) context) length))
+
+(defn link-release! [(context (ptr u8))] (-> void)
+  (release-receive! (cast (ptr Device) context)))
+
+(defn link-mac [(context (ptr u8)) (position i64)] (-> u8)
+  (mac (cast (ptr Device) context) position))
+
+(defn bind-link! [(device (ptr Device)) (link (ptr packet/Link))] (-> void)
+  (set! (.context link) (cast (ptr u8) device))
+  (set! (.tx link) (fnptr-of link-transmit!))
+  (set! (.rx link) (fnptr-of link-receive!))
+  (set! (.release link) (fnptr-of link-release!))
+  (set! (.mac-byte link) (fnptr-of link-mac)))

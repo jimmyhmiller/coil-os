@@ -1,0 +1,354 @@
+(module amd-vm-hub)
+(import "coil.primitive" :as primitive)
+(import "amd-discovery" :as discovery)
+(import "clock" :as clock)
+(import "amd-wait" :as amd-wait)
+
+(export Registers HdpRegisters mmhub-registers gfxhub-registers hdp-registers flush-hdp! idle-for-takeover? fault-sample! fault-status fault-changed? program-aperture! prepare-system! enable-domain! prepare-invalidation! prepare-mmhub-walker! flush-vmid0! verify!)
+(export FlushResult)
+
+(defstruct Registers [(control u64) (base u64) (fault u64) (l2 u64)
+                      (system u64) (default-page u64) (range-low u64)
+                      (mmhub-base (Option u64))])
+
+(defstruct HdpRegisters [(flush u64) (memory-size u64)])
+
+(defn hdp-registers [(table (slice u8)) (words u64)] (-> (Option HdpRegisters))
+  (match (discovery/find-ip table 0 108 0)
+    (None [] (None))
+    (Some [ip]
+      (if (and (= (.major ip) 7) (= (.minor ip) 11) (<= (.revision ip) 1))
+          (match (discovery/register-base ip 2)
+            (None [] (None))
+            (Some [base]
+              (if (and (> words 0xf7) (< base (- words 0xf7)))
+                  (Some (HdpRegisters :flush (+ base 0xf7) :memory-size (+ base 0xc3)))
+                  (None))))
+          (None)))))
+
+(defn addresses [(block discovery/IpBlock) (segment i64)
+                 (control u64) (base u64) (l2 u64) (system u64)
+                 (default-page u64) (range-low u64) (memory-hub bool) (words u64)] (-> (Option Registers))
+  (match (discovery/register-base block segment)
+    (None [] (None))
+    (Some [offset]
+      (let [last (if (> (+ base 0x41) (+ system 5)) (+ base 0x41) (+ system 5))]
+        (if (and (> words last) (< offset (- words last)))
+          (Some (Registers :control (+ offset control) :base (+ offset base)
+                           :fault (+ offset l2 9) :l2 (+ offset l2)
+                           :system (+ offset system) :default-page (+ offset default-page)
+                           :range-low (+ offset range-low)
+                           :mmhub-base (if memory-hub (Some offset) (None))))
+          (None))))))
+
+(defn mmhub-registers [(table (slice u8)) (words u64)] (-> (Option Registers))
+  (match (discovery/find-ip table 0 34 0)
+    (None [] (None))
+    (Some [ip]
+      (if (and (= (.major ip) 3)
+               (or (and (= (.minor ip) 3) (<= (.revision ip) 2))
+                   (and (= (.minor ip) 4) (= (.revision ip) 0))))
+          (addresses ip 1 0x840 0x8ab 0x800 0x9ee 0x9d8 0x887 true words)
+          (None)))))
+
+(defn gfxhub-registers [(table (slice u8)) (words u64)] (-> (Option Registers))
+  (match (discovery/find-ip table 0 11 0)
+    (None [] (None))
+    (Some [ip]
+      (if (and (= (.major ip) 11) (= (.minor ip) 5) (= (.revision ip) 1))
+          (addresses ip 0 0x168c 0x16f7 0x15c0 0x167e 0x15a8 0x16d3 false words)
+          (None)))))
+
+; The owner supplies the physical address of a VRAM page table and a
+; disabled VMID0 context. Program the six Linux VMID0 address registers
+; before initializing the translation caches or enabling the context.
+(defn program-aperture! [(mmio (ptr u32)) (words u64) (registers Registers)
+                         (table-physical u64) (start u64) (end u64)] (-> bool)
+  (let [base (.base registers)
+        control (.control registers)]
+    (if (or (>= control words) (<= words 0x41) (>= base (- words 0x41))
+            (= table-physical 0) (!= (& table-physical 4095) 0)
+            (>= table-physical 0x1000000000000)
+            (!= (& start 4095) 0) (!= (& end 4095) 4095)
+            (> start end) (>= end 0x800000000000)
+            (!= (& (primitive/volatile-load u32 (index mmio (cast i64 control))) 1) 0))
+        false
+        (let [low (cast i64 base)]
+          ; A VRAM root PDE has the valid flag and a translated address.
+          (primitive/volatile-store! (index mmio low) (| (cast u32 table-physical) 1))
+          (primitive/volatile-store! (index mmio (+ low 1)) (cast u32 (>> table-physical 32)))
+          (primitive/volatile-store! (index mmio (+ low 0x20)) (cast u32 (>> start 12)))
+          (primitive/volatile-store! (index mmio (+ low 0x21)) (cast u32 (>> start 44)))
+          (primitive/volatile-store! (index mmio (+ low 0x40)) (cast u32 (>> end 12)))
+          (primitive/volatile-store! (index mmio (+ low 0x41)) (cast u32 (>> end 44)))
+          true))))
+
+(defn read-register [(mmio (ptr u32)) (register u64)] (-> u32)
+  (primitive/volatile-load u32 (index mmio (cast i64 register))))
+
+(defn idle-for-takeover? [(mmio (ptr u32)) (words u64) (registers Registers)] (-> bool)
+  (and (< (.control registers) words)
+       (= (& (read-register mmio (.control registers)) 1) 0)
+       (match (.mmhub-base registers)
+         (None [] true)
+         (Some [base]
+           (and (> words 0x708) (< base (- words 0x708))
+                (= (& (read-register mmio (+ base 0x708)) 1) 0))))))
+
+(defn fault-status [(mmio (ptr u32)) (words u64) (registers Registers)] (-> u32)
+  (let [status (+ (.fault registers) 3)]
+    (if (< status words) (read-register mmio status) 0xffffffff)))
+
+(defn fault-changed? [(before u32) (after u32)] (-> bool)
+  (and (!= after before) (!= after 0xffffffff) (!= (& after 0x400001ff) 0)))
+
+(defn write-register! [(mmio (ptr u32)) (register u64) (value u32)] (-> void)
+  (primitive/volatile-store! (index mmio (cast i64 register)) value))
+
+(defn set-fields! [(mmio (ptr u32)) (register u64) (mask u32) (value u32)] (-> void)
+  (write-register! mmio register (| (& (read-register mmio register) (^ mask 0xffffffff)) value)))
+
+; Acknowledge a latched fault before the queue runs. A repeated fault can
+; then be distinguished from a matching status left by the previous owner.
+(defn fault-sample! [(mmio (ptr u32)) (words u64) (registers Registers)] (-> u32)
+  (let [status (fault-status mmio words registers)
+        fault (.fault registers)]
+    (when (and (> fault 0) (< fault words) (fault-changed? 0 status))
+      (let [control (- fault 1)
+            value (read-register mmio control)]
+        (when (!= value 0xffffffff)
+          (write-register! mmio control (| value 1)))))
+    (fault-status mmio words registers)))
+
+(defn write-page! [(mmio (ptr u32)) (register u64) (address u64)] (-> void)
+  (write-register! mmio register (cast u32 (>> address 12)))
+  (write-register! mmio (+ register 1) (cast u32 (>> address 44))))
+
+; Native GMC11 with AGP disabled and flat VMID0 page tables. Both hubs
+; expose the same field layouts but use different discovery bases.
+(defn prepare-system! [(mmio (ptr u32)) (words u64) (registers Registers)
+                       (fb-start u64) (fb-end u64) (scratch u64) (dummy u64)] (-> bool)
+  (let [control (.control registers) fault (.fault registers) l2 (.l2 registers)
+        system (.system registers) page (.default-page registers)]
+    (if (or (<= words 30) (>= l2 (- words 30)) (>= system (- words 5))
+            (>= fault (- words 7)) (>= page (- words 1)) (>= control words)
+            (> fb-start fb-end) (>= fb-end 0x1000000000000)
+            (= scratch 0) (>= scratch 0x1000000000000)
+            (= dummy 0) (>= dummy 0x100000000000)
+            (!= (& (| scratch dummy) 4095) 0)
+            (!= (& (read-register mmio control) 1) 0))
+        false
+        (do
+          ; AGP top, bottom and base.
+          (write-register! mmio system 0)
+          (write-register! mmio (+ system 1) 0xffffff)
+          (write-register! mmio (+ system 2) 0)
+          (write-register! mmio (+ system 3) (cast u32 (>> fb-start 18)))
+          (write-register! mmio (+ system 4) (cast u32 (>> fb-end 18)))
+          (write-page! mmio page scratch)
+          (write-page! mmio (+ fault 6) dummy)
+          ; Match Linux's default-page routing. Clear any inherited crash
+          ; mode so a translation error can be diagnosed and the CP halted.
+          (set-fields! mmio (- fault 1) 0xc0001ffc 0x1ffc)
+          (set-fields! mmio fault 0x40000 0x40000)
+          ; L1 TLB, advanced driver model, system access mode 3, MTYPE_UC.
+          (set-fields! mmio (+ system 5) 0x3ff9 0x1859)
+          ; L2 cache, default page out to system, and identity mode 1.
+          (set-fields! mmio l2 0x03fc0903 0x00080801)
+          (set-fields! mmio (+ l2 1) 3 3)
+          (write-register! mmio (+ l2 2) 0x80130009)
+          (write-register! mmio (+ l2 24) 1)
+          (write-register! mmio (+ l2 30) 0x3fe0)
+          true))))
+
+; Publish VMID0 only after the address registers and flat GART backing
+; have been initialized and the owner has quiesced GPU clients.
+(defn enable-domain! [(mmio (ptr u32)) (words u64) (registers Registers)] (-> bool)
+  (let [control (.control registers)]
+    (if (or (>= control words) (!= (& (read-register mmio control) 1) 0))
+        false
+        (do (set-fields! mmio control 0x87 1) true))))
+
+(defn prepare-invalidation! [(mmio (ptr u32)) (words u64) (registers Registers)]
+  (-> bool)
+  (let [first (.range-low registers) identity (+ (.l2 registers) 18)]
+    (if (or (< words 36) (> first (- words 36)) (> identity (- words 6)))
+        false
+        (do
+          ; Disable the user-context identity aperture, then give each
+          ; Linux invalidation engine the full address range.
+          (write-register! mmio identity 0xffffffff)
+          (write-register! mmio (+ identity 1) 0xf)
+          (for i (range 2 6) (write-register! mmio (+ identity (cast u64 i)) 0))
+          (for i (range 0 18)
+            (let [address (+ first (cast u64 (* i 2)))]
+              (write-register! mmio address 0xffffffff)
+              (write-register! mmio (+ address 1) 0x1f)))
+          true))))
+
+; MMHUB v3.3 has a second, standalone walker for VMID0. Unlike the
+; ordinary root register its table pointer is stored in page units.
+(defn prepare-mmhub-walker! [(mmio (ptr u32)) (words u64) (registers Registers)
+                            (table u64) (start u64) (end u64)] (-> bool)
+  (match (.mmhub-base registers)
+    (None [] false)
+    (Some [base]
+      (if (or (<= words 0x710) (>= base (- words 0x710))
+              (= table 0) (!= (& table 4095) 0) (>= table 0x1000000000000)
+              (!= (& start 4095) 0) (!= (& end 4095) 4095)
+              (> start end) (>= end 0x800000000000)
+              (!= (& (read-register mmio (+ base 0x708)) 1) 0))
+          false
+          (do
+            (write-page! mmio (+ base 0x70a) table)
+            (write-page! mmio (+ base 0x70c) start)
+            (write-page! mmio (+ base 0x70e) end)
+            (set-fields! mmio (+ base 0x708) 7 1)
+            (write-register! mmio (+ base 0x710) 0xfffe)
+            (set-fields! mmio (+ base 0x707) 0x900 0x900)
+            (write-register! mmio (+ base 0x0a4) 0)
+            (write-register! mmio (+ base 0x163) 3)
+            true)))))
+
+(defn memory-barrier! [] (-> void)
+  (primitive/machine-code (X86_64) 0x0f 0xae 0xf0))
+
+; NBIF 7.11's PF1 coherency flush is the direct register used by Linux
+; when no remapped HDP page is configured. Read CONFIG_MEMSIZE afterward
+; to complete the posted write before touching the VM invalidation engine.
+(defn flush-hdp! [(mmio (ptr u32)) (registers HdpRegisters)] (-> bool)
+  (memory-barrier!)
+  (write-register! mmio (.flush registers) 0)
+  (let [size (read-register mmio (.memory-size registers))]
+    (and (!= size 0) (!= size 0xffffffff))))
+
+(defn wait-flag! [(mmio (ptr u32)) (register u64) (timeout-us u32)] (-> bool)
+  (block :result
+    (for i (range 0 (cast i64 timeout-us))
+      (let [value (read-register mmio register)]
+        (when (and (!= value 0xffffffff) (!= (& value 1) 0))
+          (return-from :result true)))
+      (amd-wait/service!)
+      (clock/delay-us! 1))
+    false))
+
+(defsum FlushResult
+  (Flushed)
+  (InvalidEngine)
+  (SemaphoreTimeout)
+  (AckTimeout [(request u32) (ack u32)]))
+
+; Direct GMC11 invalidation before KIQ or MES is available. Only a powered
+; hub may be used. Linux reserves invalidate engine 17 for GART.
+(defn flush-vmid0! [(mmio (ptr u32)) (words u64) (registers Registers) (timeout-us u32)]
+  (-> FlushResult)
+  (block :result
+    (let [first (.range-low registers)]
+      (when (or (< first 0x36) (>= first words) (= timeout-us 0))
+        (return-from :result (InvalidEngine)))
+      (let [semaphore (- first 0x25)
+            request (- first 0x13)
+            ack (- first 1)
+            memory-hub (match (.mmhub-base registers) (Some [_] true) (None [] false))]
+        (when (and memory-hub (not (wait-flag! mmio semaphore timeout-us)))
+          (return-from :result (SemaphoreTimeout)))
+        (memory-barrier!)
+        ; MMHUB v3.3/v3.4 uses flush type 1 for the GART invalidation.
+        ; GFXHUB v11.5.1 uses type 0.
+        (write-register! mmio request (if memory-hub 0x00f90001 0x00f80001))
+        (let [result (if (wait-flag! mmio ack timeout-us)
+                         (Flushed)
+                         (AckTimeout (read-register mmio request) (read-register mmio ack)))]
+          (when memory-hub (write-register! mmio semaphore 0))
+          result)))))
+
+(defn verify-walker! [] (-> bool)
+  (let [mmio (cast (ptr u32) (primitive/alloc-static (array u32 4096)))
+        hub (Registers :control 0x840 :base 0x8ab :fault 0x809 :l2 0x800
+                       :system 0x9ee :default-page 0x9d8 :range-low 0x887
+                       :mmhub-base (Some (: 0 u64)))]
+    (for i (range 0 4096) (primitive/volatile-store! (index mmio i) (: 0 u32)))
+    (and (let [hdp (HdpRegisters :flush 0xe17 :memory-size 0xde3)]
+           (write-register! mmio 0xe17 1)
+           (write-register! mmio 0xde3 512)
+           (and (flush-hdp! mmio hdp) (= (read-register mmio 0xe17) 0)))
+         (not (prepare-mmhub-walker! mmio 0x710 hub 0x345678000 0x7fff00000000 0x7fff1fffffff))
+         (= (read-register mmio 0x708) 0)
+         (prepare-mmhub-walker! mmio 4096 hub 0x345678000 0x7fff00000000 0x7fff1fffffff)
+         (= (read-register mmio 0x70a) 0x345678)
+         (= (read-register mmio 0x70b) 0)
+         (= (read-register mmio 0x70c) 0xfff00000)
+         (= (read-register mmio 0x70d) 7)
+         (= (read-register mmio 0x70e) 0xfff1ffff)
+         (= (read-register mmio 0x70f) 7)
+         (= (read-register mmio 0x708) 1)
+         (= (read-register mmio 0x710) 0xfffe)
+         (= (read-register mmio 0x707) 0x900)
+         (= (read-register mmio 0x163) 3)
+         (match (flush-vmid0! mmio 4096 hub 1) (SemaphoreTimeout [] true) (_ false))
+         (= (read-register mmio 0x874) 0)
+         (do
+           (write-register! mmio 0x862 1)
+           (write-register! mmio 0x886 0x10000)
+           (match (flush-vmid0! mmio 4096 hub 1)
+             (AckTimeout [request ack] (and (= request 0xf90001) (= ack 0x10000)))
+             (_ false)))
+         (= (read-register mmio 0x862) 0)
+         (do
+           (write-register! mmio 0x862 1)
+           (write-register! mmio 0x886 1)
+           (match (flush-vmid0! mmio 4096 hub 1) (Flushed [] true) (_ false)))
+         (= (read-register mmio 0x874) 0xf90001)
+         (= (read-register mmio 0x862) 0)
+         (not (prepare-mmhub-walker! mmio 4096 hub 0x345678000 0x7fff00000000 0x7fff1fffffff)))))
+
+(defn verify! [] (-> bool)
+  (let [(mut registers) (zeroed (array u32 128))
+        mmio (cast (ptr u32) (mut registers))
+        hub (Registers :control 3 :base 16 :fault 105 :l2 96 :system 84 :default-page 91
+                       :range-low 20 :mmhub-base (None))]
+    (store! (index mmio 3) (: 1 u32))
+    (store! (index mmio 104) (: 0xc0010000 u32))
+    (and (verify-walker!)
+         (fault-changed? 0 0x1234)
+         (fault-changed? 0 1)
+         (fault-changed? 0 0x40000000)
+         (not (fault-changed? 0x1234 0x1234))
+         (not (fault-changed? 0 0xffffffff))
+         (not (fault-changed? 0 0x1000))
+         (= (fault-status mmio 108 hub) 0xffffffff)
+         (not (idle-for-takeover? mmio 128 hub))
+         (not (idle-for-takeover? mmio 3 hub))
+         (not (program-aperture! mmio 128 hub 0x345678000 0x7fff00000000 0x7fff1fffffff))
+         (= (load (index mmio 16)) 0)
+         (do
+           (store! (index mmio 3) (: 0 u32))
+           (and (idle-for-takeover? mmio 128 hub)
+                (program-aperture! mmio 128 hub 0x345678000 0x7fff00000000 0x7fff1fffffff)))
+         (= (load (index mmio 16)) 0x45678001)
+         (= (load (index mmio 17)) 3)
+         (= (load (index mmio 48)) 0xfff00000)
+         (= (load (index mmio 49)) 7)
+         (= (load (index mmio 80)) 0xfff1ffff)
+         (= (load (index mmio 81)) 7)
+         (= (load (index mmio 3)) 0)
+         (not (prepare-system! mmio 128 hub 0x40000000 0x7fffffff 0x1001 0x3000))
+         (= (read-register mmio 85) 0)
+         (prepare-system! mmio 128 hub 0x40000000 0x7fffffff 0x1000 0x12345000)
+         (= (read-register mmio 85) 0xffffff)
+         (= (read-register mmio 87) 0x1000)
+         (= (read-register mmio 88) 0x1fff)
+         (= (read-register mmio 89) 0x1859)
+         (= (read-register mmio 96) 0x80801)
+         (= (read-register mmio 98) 0x80130009)
+         (= (read-register mmio 104) 0x00011ffc)
+         (= (read-register mmio 111) 0x12345)
+         (enable-domain! mmio 128 hub)
+         (= (read-register mmio 3) 1)
+         (not (prepare-system! mmio 128 hub 0x40000000 0x7fffffff 0x2000 0x3000))
+         (prepare-invalidation! mmio 128 hub)
+         (= (read-register mmio 20) 0xffffffff)
+         (= (read-register mmio 55) 0x1f)
+         (= (read-register mmio 114) 0xffffffff)
+         (= (read-register mmio 115) 0xf)
+         (not (prepare-mmhub-walker! mmio 128 hub 0x2000 0x40000000 0x7fffffff)))))

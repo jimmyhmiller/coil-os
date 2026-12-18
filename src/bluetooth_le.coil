@@ -1,0 +1,383 @@
+(module bluetooth-le)
+
+(export stable-peer? advertising-report? advertisement-name? advertised-service? matching-peer named-peer AMBIGUOUS-PEER
+        peer-address
+        SECURE-FLAG PASSKEY-FLAG CLASSIC-FLAG SETUP-FLAG MOUSE-FLAG DEBUG-FLAG
+        connection-handle
+        word
+        channel-pdu
+        mtu-response
+        hid-service-step
+        HidCharacteristics
+        boot-input-kind
+        hid-characteristic-step!
+        report-map-page
+        descriptor-step
+        report-characteristic
+        read-response
+        notification
+        write-ok?)
+
+(defn advertising-data? [(bytes (slice u8)) (start i64) (length i64)] (-> bool)
+  (block
+    :result
+      (let [end (+ start length)
+            (mut offset) start]
+        (while (< offset end)
+          (let [size (cast i64 (get bytes offset))]
+            (when (= size 0)
+              ; Zero-length elements are permitted only as trailing padding.
+              (for i (range offset end)
+                (when (!= (get bytes i) 0) (return-from :result false)))
+              (return-from :result true))
+            (when (> (+ offset size 1) end) (return-from :result false))
+            (set! offset (+ offset size 1))))
+        true)))
+
+(defn advertising-report? [(event (slice u8))] (-> bool)
+  (block
+    :result
+      (let [size (len event)]
+        (when (or (< size 4)
+                  (!= (get event 0) 0x3e)
+                  (!= (+ (cast i64 (get event 1)) 2) size)
+                  (!= (get event 2) 2)
+                  (= (get event 3) 0))
+          (return-from :result false))
+        (let [(mut offset) 4]
+          (for report (range 0 (cast i64 (get event 3)))
+            (when (> (+ offset 10) size) (return-from :result false))
+            (let [length (cast i64 (get event (+ offset 8)))
+                  next (+ offset length 10)]
+              (when (or (> length 31)
+                        (> next size)
+                        (not (advertising-data? event (+ offset 9) length)))
+                (return-from :result false))
+              (set! offset next)))
+          (= offset size)))))
+
+(defn advertisement-name? [(data (slice u8)) (name (slice u8))] (-> bool)
+  (block :result
+    (when (or (= (len name) 0) (not (advertising-data? data 0 (len data))))
+      (return-from :result false))
+    (let [(mut offset) 0]
+      (while (< offset (len data))
+        (let [size (cast i64 (get data offset))]
+          (when (= size 0) (break))
+          (let [kind (get data (+ offset 1))]
+            (when (and (or (= kind 8) (= kind 9)) (= (- size 1) (len name)))
+              (let [value (slice::new (index (slice::data data) (+ offset 2)) (- size 1))]
+                (when (= value name) (return-from :result true)))))
+          (set! offset (+ offset size 1)))))
+    false))
+
+(defn advertised-service? [(data (slice u8)) (uuid (slice u8))] (-> bool)
+  (block :result
+    (when (or (!= (len uuid) 16) (not (advertising-data? data 0 (len data))))
+      (return-from :result false))
+    (let [(mut offset) 0]
+      (while (< offset (len data))
+        (let [size (cast i64 (get data offset))]
+          (when (= size 0) (break))
+          (let [kind (get data (+ offset 1))
+                length (- size 1)]
+            (when (and (or (= kind 6) (= kind 7)) (= (% length 16) 0))
+              (for item (range 0 (/ length 16))
+                (when (= (slice::new (index (slice::data data) (+ offset 2 (* item 16))) 16) uuid)
+                  (return-from :result true)))))
+          (set! offset (+ offset size 1)))))
+    false))
+
+(const AMBIGUOUS-PEER (: 0xffffffffffffffff u64))
+
+(defn matching-peer [(event (slice u8)) (name (slice u8)) (uuid (slice u8))] (-> u64)
+  (block :result
+    (when (not (advertising-report? event)) (return-from :result 0))
+    (let [(mut start) 4
+          (mut found) (: 0 u64)]
+      (for i (range 0 (cast i64 (get event 3)))
+        (let [kind (get event start)
+              type (get event (+ start 1))
+              length (cast i64 (get event (+ start 8)))
+              data (slice::new (index (slice::data event) (+ start 9)) length)]
+          (when (and (or (= kind 0) (= kind 4)) (<= type 1)
+                     (if (= (len uuid) 0)
+                         (advertisement-name? data name)
+                         (advertised-service? data uuid)))
+            (let [(mut address) (: 0 u64)]
+              (for i (range 0 6)
+                (set! address (| address (<< (cast u64 (get event (+ start 2 i)))
+                                              (cast u64 (* i 8))))))
+              (when (!= address 0)
+                (let [candidate (| 0x2000000000000 (| address (<< (cast u64 type) 48)))]
+                  (when (and (!= found 0) (!= found candidate))
+                    (return-from :result AMBIGUOUS-PEER))
+                  (set! found candidate)))))
+          (set! start (+ start length 10))))
+      found)))
+
+(defn named-peer [(event (slice u8)) (name (slice u8))] (-> u64)
+  (matching-peer event name (zeroed (slice u8))))
+
+(defn hex-nibble [(byte u8)] (-> u64)
+  (cond (and (>= byte 48) (<= byte 57)) (cast u64 (- byte 48))
+        (and (>= byte 65) (<= byte 70)) (cast u64 (- byte 55))
+        (and (>= byte 97) (<= byte 102)) (cast u64 (- byte 87))
+        :else 16))
+
+(const SECURE-FLAG (: 0x4000000000000 u64))
+(const PASSKEY-FLAG (: 0x8000000000000 u64))
+(const CLASSIC-FLAG (: 0x10000000000000 u64))
+(const SETUP-FLAG (: 0x20000000000000 u64))
+(const MOUSE-FLAG (: 0x40000000000000 u64))
+(const DEBUG-FLAG (: 0x80000000000000 u64))
+
+; Encode a validated address with its type in bit 48 and a present marker
+; in bit 49. The low 48 bits preserve HCI's little-endian address order.
+(defn peer-address [(text (slice u8))] (-> u64)
+  (block :result
+    (when (or (!= (len text) 19)
+              (!= (get text 1) 32)
+              (and (!= (get text 0) 48) (!= (get text 0) 49)))
+      (return-from :result 0))
+    (let [(mut address) (: 0 u64)]
+      (for i (range 0 6)
+        (let [index (+ 2 (* i 3))
+              high (hex-nibble (get text index))
+              low (hex-nibble (get text (+ index 1)))]
+          (when (or (>= high 16)
+                    (>= low 16)
+                    (and (< i 5) (!= (get text (+ index 2)) 58)))
+            (return-from :result 0))
+          (set! address (| (<< address 8) (| (<< high 4) low)))))
+      (| 0x2000000000000 (| address (<< (cast u64 (- (get text 0) 48)) 48))))))
+
+(defn stable-peer? [(peer u64)] (-> bool)
+  (and (!= (& peer 0xffffffffffff) 0)
+       (or (= (& (>> peer 48) 1) 0) (= (& (>> peer 46) 3) 3))))
+
+(defn connection-handle [(event (slice u8)) (peer u64)] (-> u32)
+  (if (and (= (len event) 21)
+           (= (get event 0) 0x3e)
+           (= (get event 1) 19)
+           (= (get event 2) 1)
+           (= (get event 3) 0)
+           (= (get event 6) 0)
+           (= (cast u64 (get event 7)) (& (>> peer 48) 1)))
+      (block :result
+        (for i (range 0 6)
+          (when (!= (get event (+ i 8)) (cast u8 (>> peer (cast u64 (* i 8)))))
+            (return-from :result 0)))
+        (let [handle
+                (| (cast u32 (get event 4)) (<< (cast u32 (get event 5)) 8))]
+          (if (<= handle 0xeff) (+ handle 1) 0)))
+      0))
+
+(defn word [(packet (slice u8)) (offset i64)] (-> u32)
+  (| (cast u32 (get packet offset)) (<< (cast u32 (get packet (+ offset 1))) 8)))
+
+(defn channel-pdu [(packet (slice u8)) (handle u32) (channel u32)] (-> (slice u8))
+  (let [length (len packet)]
+    (if (and (>= length 9)
+             (= (& (word packet 0) 0xfff) handle)
+             (= (& (word packet 0) 0xc000) 0)
+             (!= (& (word packet 0) 0x3000) 0x1000)
+             (= (cast i64 (word packet 2)) (- length 4))
+             (= (cast i64 (word packet 4)) (- length 8))
+             (= (word packet 6) channel))
+        (slice::new (index (slice::data packet) 8) (- length 8))
+        (zeroed (slice u8)))))
+
+(defn att-pdu [(packet (slice u8)) (handle u32)] (-> (slice u8))
+  (channel-pdu packet handle 4))
+
+(defn mtu-response [(packet (slice u8)) (handle u32)] (-> u32)
+  (let [pdu (att-pdu packet handle)]
+    (if (and (= (len pdu) 3) (= (get pdu 0) 3))
+        (let [mtu (word pdu 1)]
+          (if (and (>= mtu 23) (<= mtu 517)) mtu 0))
+        0)))
+
+; Zero is invalid and 0x10000 is end of discovery. A match packs
+; the start and end handles in the low 32 bits, with bit 32 set.
+(defn hid-service-step [(packet (slice u8)) (handle u32) (start u32)] (-> u64)
+  (block
+    :result
+      (let [pdu (att-pdu packet handle)
+            length (len pdu)]
+        (when (and (= length 5)
+                   (= (get pdu 0) 1)
+                   (= (get pdu 1) 0x10)
+                   (= (get pdu 4) 0x0a))
+          (return-from :result 0x10000))
+        (when (or (< length 2) (!= (get pdu 0) 0x11)) (return-from :result 0))
+        (let [size (cast i64 (get pdu 1))
+              (mut next) start
+              (mut service) (: 0 u64)]
+          (when (or (and (!= size 6) (!= size 20))
+                    (= length 2)
+                    (!= (% (- length 2) size) 0))
+            (return-from :result 0))
+          (for i (range 0 (/ (- length 2) size))
+            (let [offset (+ 2 (* size i))
+                  first (word pdu offset)
+                  last (word pdu (+ offset 2))]
+              (when (or (< first next) (< last first)) (return-from :result 0))
+              (when (and (= size 6) (= (word pdu (+ offset 4)) 0x1812))
+                (set! service
+                      (| 0x100000000
+                         (| (<< (cast u64 last) 16) (cast u64 first)))))
+              (set! next (+ last 1))))
+          (if (= service 0) (cast u64 next) service)))))
+
+(defstruct ReportCharacteristic [(value u32) (end u32)])
+
+(defstruct HidCharacteristics
+  [(report-map u32)
+   (report-count i64)
+   (reports (array ReportCharacteristic 16))
+   (protocol-mode u32)
+   (boot-keyboard u32)
+   (boot-mouse u32)
+   (keyboard-end u32)
+   (mouse-end u32)])
+
+(defn boot-input-kind [(found HidCharacteristics) (require-mouse bool)] (-> u32)
+  (cond (and (not require-mouse) (!= (.boot-keyboard found) 0)) 1
+        (!= (.boot-mouse found) 0) 2
+        :else 0))
+
+(defn report-characteristic [(found (ptr HidCharacteristics)) (n i64)]
+  (-> (ptr ReportCharacteristic))
+  (index (cast (ptr ReportCharacteristic) (field found reports)) n))
+
+(defn hid-characteristic-step! [(packet (slice u8))
+                                (handle u32)
+                                (start u32)
+                                (end u32)
+                                (found (ptr HidCharacteristics))] (-> u32)
+  (block
+    :result
+      (let [pdu (att-pdu packet handle)
+            length (len pdu)]
+        (when (and (= length 5)
+                   (= (get pdu 0) 1)
+                   (= (get pdu 1) 8)
+                   (= (word pdu 2) start)
+                   (= (get pdu 4) 0x0a))
+          (return-from :result (+ end 1)))
+        (when (or (< length 2) (!= (get pdu 0) 9)) (return-from :result 0))
+        (let [size (cast i64 (get pdu 1))
+              (mut next) start]
+          (when (or (and (!= size 7) (!= size 21))
+                    (= length 2)
+                    (!= (% (- length 2) size) 0))
+            (return-from :result 0))
+          ; First validate every record so malformed pages cannot partially
+          ; update the discovered handles.
+          (for i (range 0 (/ (- length 2) size))
+            (let [offset (+ 2 (* size i))
+                  declaration (word pdu offset)
+                  value (word pdu (+ offset 3))]
+              (when (or (< declaration next)
+                        (<= value declaration)
+                        (> value end))
+                (return-from :result 0))
+              (set! next (+ value 1))))
+          (for i (range 0 (/ (- length 2) size))
+            (let [offset (+ 2 (* size i))
+                  declaration (word pdu offset)
+                  value (word pdu (+ offset 3))
+                  uuid (if (= size 7) (word pdu (+ offset 5)) 0)
+                  notify (!= (& (get pdu (+ offset 2)) 0x10) 0)]
+              (when (and (!= (.boot-keyboard found) 0)
+                         (= (.keyboard-end found) end))
+                (set! (.keyboard-end found) (- declaration 1)))
+              (when (and (!= (.boot-mouse found) 0) (= (.mouse-end found) end))
+                (set! (.mouse-end found) (- declaration 1)))
+              (when (> (.report-count found) 0)
+                (let [previous (report-characteristic found (- (.report-count found) 1))]
+                  (when (= (.end previous) end)
+                    (set! (.end previous) (- declaration 1)))))
+              (cond (= uuid 0x2a4b) (set! (.report-map found) value)
+                    (and (= uuid 0x2a4d) notify (< (.report-count found) 16))
+                      (do
+                        (store! (report-characteristic found (.report-count found))
+                                (ReportCharacteristic :value value :end end))
+                        (set! (.report-count found) (+ (.report-count found) 1)))
+                    (= uuid 0x2a4e) (set! (.protocol-mode found) value)
+                    (and (= uuid 0x2a22) notify (= (.boot-keyboard found) 0))
+                      (do
+                        (set! (.boot-keyboard found) value)
+                        (set! (.keyboard-end found) end))
+                    (and (= uuid 0x2a33) notify (= (.boot-mouse found) 0))
+                      (do
+                        (set! (.boot-mouse found) value)
+                        (set! (.mouse-end found) end)))))
+          next))))
+
+; Return the data after the ATT Read Response opcode. A zero-length value
+; is permitted, so missing/malformed responses are represented separately.
+(defn report-map-page [(packet (slice u8)) (handle u32) (attribute u32) (offset u32)]
+  (-> (Option (slice u8)))
+  (let [pdu (att-pdu packet handle)
+        size (len pdu)
+        response (if (= offset 0) (: 11 u8) (: 13 u8))]
+    (cond (and (>= size 1) (<= size 23) (= (get pdu 0) response))
+            (Some (slice::new (index (slice::data pdu) 1) (- size 1)))
+          ; GATT long-value termination applies only to the current Read Blob
+          ; request. Attribute Not Long is valid after a single full page.
+          (and (> offset 0) (= size 5) (= (get pdu 0) 1)
+               (= (get pdu 1) 12) (= (word pdu 2) attribute)
+               (or (= (get pdu 4) 7)
+                   (and (= offset 22) (= (get pdu 4) 11))))
+            (Some (zeroed (slice u8)))
+          :else (None))))
+
+; Return zero for an invalid reply, an advancing cursor when there is no
+; match on the page, or bit 17 plus the matching attribute handle.
+(defn descriptor-step [(packet (slice u8)) (handle u32) (start u32) (end u32) (uuid u32)]
+  (-> u32)
+  (block
+    :result
+      (let [pdu (att-pdu packet handle)
+            length (len pdu)]
+        (when (and (= length 5)
+                   (= (get pdu 0) 1)
+                   (= (get pdu 1) 4)
+                   (= (word pdu 2) start)
+                   (= (get pdu 4) 10))
+          (return-from :result (+ end 1)))
+        (when (or (< length 2) (!= (get pdu 0) 5)) (return-from :result 0))
+        (let [width (case (get pdu 1) 1 4 2 18 0)
+              (mut next) start
+              (mut found) (: 0 u32)]
+          (when (or (= width 0) (= length 2) (!= (% (- length 2) width) 0))
+            (return-from :result 0))
+          (for i (range 0 (/ (- length 2) width))
+            (let [offset (+ 2 (* i width))
+                  address (word pdu offset)]
+              (when (or (< address next) (> address end))
+                (return-from :result 0))
+              (when (and (= width 4)
+                         (= (word pdu (+ offset 2)) uuid)
+                         (= found 0))
+                (set! found (| 0x20000 address)))
+              (set! next (+ address 1))))
+          (if (= found 0) next found)))))
+
+(defn notification [(packet (slice u8)) (handle u32) (attribute u32)]
+  (-> (slice u8))
+  (let [pdu (att-pdu packet handle)]
+    (if (and (> (len pdu) 3) (= (get pdu 0) 0x1b) (= (word pdu 1) attribute))
+        (slice::new (index (slice::data pdu) 3) (- (len pdu) 3))
+        (zeroed (slice u8)))))
+
+(defn write-ok? [(packet (slice u8)) (handle u32)] (-> bool)
+  (= (att-pdu packet handle) (: [19] (slice u8))))
+
+(defn read-response [(packet (slice u8)) (handle u32)] (-> (slice u8))
+  (let [pdu (att-pdu packet handle)]
+    (if (and (> (len pdu) 1) (= (get pdu 0) 11))
+        (slice::new (index (slice::data pdu) 1) (- (len pdu) 1))
+        (zeroed (slice u8)))))

@@ -1,0 +1,420 @@
+(module boot)
+(import "coil.cc" :as cc)
+(import "acpi" :as acpi)
+(import "coil.primitive" :as primitive)
+(import "pci" :as pci)
+(import "physical-memory" :as memory)
+(import "physical-mapping" :as mapping)
+(import "paging" :as paging)
+(import "clock" :as clock)
+(import "display" :as graphics)
+(import "terminal" :as terminal)
+(import "xhci" :as xhci)
+(import "live-probe" :as live-probe)
+
+(export-c [efi-main :as "efi_main"]
+          [map-driver-io! :as "coil_ioremap"]
+          [unmap-driver-io! :as "coil_iounmap"])
+
+(defn map-driver-io! [(physical u64) (length u64)] (-> (ptr u8))
+  (let [offset (& physical 4095)]
+    (if (or (= length 0) (> length 0x8000000000))
+        (cast (ptr u8) 0)
+        (let [base
+                (mapping/map! (- physical offset)
+                              (/ (+ length offset 4095) 4096)
+                              0)]
+          (cast (ptr u8) (if (= base 0) 0 (+ base offset)))))))
+
+(defn unmap-driver-io! [(address (ptr u8))] (-> void)
+  (let [location (cast u64 address)]
+    (mapping/unmap! (- location (& location 4095))))
+  (do))
+
+; x86-64 UEFI system table and boot-services table prefixes.
+(defstruct SystemTable
+  [(through-runtime-services (array u64 12))
+   (boot-services (ptr BootServices))
+   (configuration-count u64)
+   (configuration (ptr ConfigurationEntry))])
+
+(defstruct BootServices
+  [(header-and-tpl (array u64 5))
+   (allocate-pages (fnptr (cc/NativeCc/C) [u32 u32 u64 (ptr u64)] u64))
+   (free-pages u64)
+   (get-memory-map (fnptr (cc/NativeCc/C)
+                          [(ptr u64) (ptr u8) (ptr u64) (ptr u64) (ptr u32)]
+                          u64))
+   (allocate-pool (fnptr (cc/NativeCc/C) [u32 u64 (ptr (ptr u8))] u64))
+   (free-pool (fnptr (cc/NativeCc/C) [(ptr u8)] u64))
+   (through-uninstall-protocol (array u64 9))
+   (handle-protocol (fnptr (cc/NativeCc/C) [u64 (ptr Guid) (ptr (ptr PciIo))] u64))
+   (through-unload-image (array u64 9))
+   (exit-boot-services (fnptr (cc/NativeCc/C) [u64 u64] u64))
+   (next-monotonic-count u64)
+   (stall (fnptr (cc/NativeCc/C) [u64] u64))
+   (through-protocols-per-handle (array u64 7))
+   (locate-handle-buffer (fnptr (cc/NativeCc/C)
+                                [u32
+                                 (ptr Guid)
+                                 (ptr u8)
+                                 (ptr u64)
+                                 (ptr (ptr u64))]
+                                u64))
+   (locate-protocol (fnptr (cc/NativeCc/C)
+                           [(ptr Guid) (ptr u8) (ptr (ptr GraphicsOutput))]
+                           u64))])
+
+(defstruct Guid [(first u32) (second u16) (third u16) (tail u64)])
+
+(defstruct PciIo
+  [(through-io (array u64 6))
+   (read-config (fnptr (cc/NativeCc/C) [(ptr PciIo) u32 u32 u64 (ptr u32)] u64))
+   (through-attributes (array u64 9))
+   (bar-attributes (fnptr (cc/NativeCc/C) [(ptr PciIo) u8 (ptr u64) (ptr (ptr u8))] u64))])
+
+(defn unaligned64 [(bytes (ptr u8)) (offset i64)] (-> u64)
+  (let [(mut value) (: 0 u64)]
+    (for i (range 0 8)
+      (set! value
+            (| value
+               (<< (cast u64 (load (index bytes (+ offset i))))
+                   (cast u64 (* i 8))))))
+    value))
+
+(defn capture-bars! [(services (ptr BootServices))
+                     (protocol (ptr PciIo))
+                     (id u32)]
+  (-> void)
+  (for i (range 0 6)
+    (let [(mut resource) (cast (ptr u8) 0)
+          status
+            (call-ptr (.bar-attributes protocol)
+                      protocol
+                      (cast u8 i)
+                      (cast (ptr u64) 0)
+                      (mut resource))]
+      (when (and (= status 0) (!= (cast u64 resource) 0))
+        ; ACPI QWord Address Space Descriptor, memory resource.
+        (when (and (= (load (index resource 0)) 0x8a)
+                   (= (load (index resource 1)) 43)
+                   (= (load (index resource 2)) 0)
+                   (= (load (index resource 3)) 0)
+                   (= (unaligned64 resource 30) 0))
+          (pci/register-firmware-bar! id
+                                      (cast u32 i)
+                                      (unaligned64 resource 14)
+                                      (unaligned64 resource 38)))
+        (call-ptr (.free-pool services) resource)))))
+
+(defn discover-pci-bars! [(services (ptr BootServices))] (-> void)
+  (let [(mut guid)
+          (Guid
+            :first 0x4cf5b200
+            :second 0x68b8
+            :third 0x4ca5
+            :tail 0x9a02503f3eb2ec9e)
+        (mut count) (: 0 u64)
+        (mut handles) (cast (ptr u64) 0)
+        status
+          (call-ptr (.locate-handle-buffer services)
+                    2
+                    (mut guid)
+                    (cast (ptr u8) 0)
+                    (mut count)
+                    (mut handles))]
+    (when (= status 0)
+      (when (<= count 8192)
+        (for i (range 0 (cast i64 count))
+          (let [(mut protocol) (cast (ptr PciIo) 0)
+                (mut id) (: 0 u32)
+                (mut class) (: 0 u32)]
+            (when (and (= (call-ptr (.handle-protocol services)
+                                    (load (index handles i))
+                                    (mut guid)
+                                    (mut protocol))
+                          0)
+                       (!= (cast u64 protocol) 0)
+                       (= (call-ptr (.read-config protocol)
+                                    protocol
+                                    2
+                                    0
+                                    1
+                                    (mut id))
+                          0)
+                       (or (= id 0x11111234) (= id 0x15861002)
+                           (and (= (call-ptr (.read-config protocol) protocol 2 8 1 (mut class)) 0)
+                                (= (>> class 8) 0x0c0330))))
+              (capture-bars! services protocol id)))))
+      (call-ptr (.free-pool services) (cast (ptr u8) handles))))
+  (do))
+
+(defstruct ConfigurationEntry [(guid Guid) (table u64)])
+
+(defn discover-platform! [(system-table (ptr SystemTable))] (-> void)
+  (block
+    :done
+      (when (<= (.configuration-count system-table) 1024)
+        (for i (range 0 (cast i64 (.configuration-count system-table)))
+          (let [entry (index (.configuration system-table) i)
+                guid (.guid entry)]
+            (when (and (= (.first guid) 0x8868e871)
+                       (= (.second guid) 0xe4f1)
+                       (= (.third guid) 0x11d3)
+                       (= (.tail guid) 0x81883cc7800022bc)
+                       (acpi/discover! (.table entry)))
+              (return-from :done (do))))))))
+
+(defstruct GraphicsOutput
+  [(query-mode (fnptr (cc/NativeCc/C) [(ptr GraphicsOutput) u32 (ptr u64) (ptr (ptr ModeInfo))] u64))
+   (set-mode (fnptr (cc/NativeCc/C) [(ptr GraphicsOutput) u32] u64))
+   (blt u64)
+   (mode (ptr GraphicsMode))])
+
+(defstruct GraphicsMode
+  [(max-mode u32)
+   (mode u32)
+   (info (ptr ModeInfo))
+   (info-size u64)
+   (framebuffer-base u64)
+   (framebuffer-size u64)])
+
+(defstruct ModeInfo
+  [(version u32)
+   (width u32)
+   (height u32)
+   (pixel-format u32)
+   (pixel-masks (array u32 4))
+   (stride u32)])
+
+(defstruct Framebuffer
+  [(pixels (ptr u32)) (width u64) (height u64) (stride u64) (layout graphics/PixelLayout) (capacity u64)])
+
+(const BUFFER-TOO-SMALL (: 0x8000000000000005 u64))
+
+(const INVALID-PARAMETER (: 0x8000000000000002 u64))
+
+(const UNSUPPORTED (: 0x8000000000000003 u64))
+
+(const LOADER-CODE (: 1 u32))
+
+(const LOADER-DATA (: 2 u32))
+
+(defn halt [] (-> never)
+  (primitive/machine-code (X86_64)
+                          0xfa  ; cli
+                          0xf4  ; hlt
+                          0xeb
+                          0xfd))  ; repeat hlt if awakened by an NMI
+
+(defn framebuffer-window [(physical u64) (bytes u64)] (-> u64)
+  (block :result
+    (when (or (= physical 0) (!= (& physical 3) 0) (= bytes 0)
+              (> physical 0x000fffffffffffff) (> bytes (- 0x0010000000000000 physical)))
+      (return-from :result 0))
+    (let [offset (& physical 4095)
+          first (- physical offset)
+          pages (/ (+ offset bytes 4095) 4096)
+          direct (paging/writable-identity? first)]
+      (for i (range 0 (cast i64 pages))
+        (let [page (+ first (* (cast u64 i) 4096))]
+          (when (if direct (not (paging/writable-identity? page)) (paging/mapped? page))
+            (return-from :result 0))))
+      (if direct physical
+          (let [mapped (mapping/map-framebuffer! first pages)]
+            (if (= mapped 0) 0 (+ mapped offset)))))))
+
+(defn show-boot-marker [(screen Framebuffer) (pixels (ptr u32))] (-> void)
+  (let [(mut y) (: 0 u64)]
+    (while (< y (.height screen))
+      (let [(mut x) (: 0 u64)]
+        (while (< x (.width screen))
+          (let [pixel
+                  (if (and (< x (/ (.width screen) 2))
+                           (< y (/ (.height screen) 2)))
+                      (: 0x00e0e0e0 u32)
+                      (: 0x00202020 u32))]
+            (primitive/volatile-store! (index pixels
+                                              (cast i64
+                                                    (+ (* y (.stride screen)) x)))
+                                       (graphics/native-color (.layout screen) pixel)))
+          (set! x (+ x 1))))
+      (set! y (+ y 1))))
+  (do))
+
+(defn exit-firmware [(image u64)
+                     (services (ptr BootServices))
+                     (screen Framebuffer)
+                     (dma u64)] (-> u64)
+  (block
+    :result
+      (let [(mut buffer) (cast (ptr u8) 0)
+            (mut capacity) (: 0 u64)
+            (mut size) (: 0 u64)
+            (mut key) (: 0 u64)
+            (mut descriptor-size) (: 0 u64)
+            (mut descriptor-version) (: 0 u32)
+            (mut attempted-exit) false]
+        (while true
+          (set! size capacity)
+          (let [status
+                  (call-ptr (.get-memory-map services)
+                            (mut size)
+                            buffer
+                            (mut key)
+                            (mut descriptor-size)
+                            (mut descriptor-version))]
+            (cond (= status BUFFER-TOO-SMALL)
+                    (do
+                      (when (> capacity 0)
+                        (let [status (call-ptr (.free-pool services) buffer)]
+                          (when (!= status 0)
+                            (when attempted-exit (halt))
+                            (return-from :result status))))
+                      ; Allow additional descriptors introduced by allocating the pool itself.
+                      (set! capacity (+ size 4096))
+                      (let [status
+                              (call-ptr (.allocate-pool services)
+                                        LOADER-DATA
+                                        capacity
+                                        (mut buffer))]
+                        (when (!= status 0)
+                          (when attempted-exit (halt))
+                          (return-from :result status))))
+                  (= status 0)
+                    (do
+                      (set! attempted-exit true)
+                      (let [status
+                              (call-ptr (.exit-boot-services services)
+                                        image
+                                        key)]
+                        (cond (= status 0)
+                                (do
+                                  (memory/initialize! buffer
+                                                      size
+                                                      descriptor-size
+                                                      descriptor-version)
+                                  (pci/report-devices!)
+                                  (let [native-display (graphics/initialize!)
+                                        physical (cast u64 (.pixels screen))
+                                        address (if native-display (: 0 u64)
+                                                    (framebuffer-window physical (.capacity screen)))
+                                        pixels (cast (ptr u32) address)
+                                        display-ready
+                                          (or native-display
+                                              (and (!= address 0)
+                                                   (graphics/install-gop! pixels physical
+                                                                          (.width screen)
+                                                                          (.height screen)
+                                                                          (.stride screen)
+                                                                          (.layout screen)
+                                                                          (.capacity screen))))]
+                                    (when (and (not display-ready) (!= address 0))
+                                      (show-boot-marker screen pixels))
+                                    (terminal/run! dma display-ready)))
+                              (!= status INVALID-PARAMETER) (halt))))
+                  :else
+                    (do
+                      (when attempted-exit (halt))
+                      (when (> capacity 0)
+                        (call-ptr (.free-pool services) buffer))
+                      (return-from :result status)))))
+        UNSUPPORTED)))
+
+(defn mode-layout [(info (ptr ModeInfo)) (bytes u64)] (-> (Option graphics/PixelLayout))
+  (if (or (= (cast u64 info) 0) (< bytes 36)
+          (= (.width info) 0) (= (.height info) 0) (< (.stride info) (.width info)))
+      (None)
+      (let [masks (cast (ptr u32) (field info pixel-masks))]
+        (graphics/gop-layout (.pixel-format info)
+                             (load (index masks 0)) (load (index masks 1))
+                             (load (index masks 2)) (load (index masks 3))))))
+
+(defn current-framebuffer [(graphics (ptr GraphicsOutput))] (-> (Option Framebuffer))
+  (block :result
+    (let [mode (.mode graphics)]
+      (when (or (= (cast u64 mode) 0) (= (.framebuffer-base mode) 0))
+        (return-from :result (None)))
+      (let [info (.info mode)]
+        (match (mode-layout info (.info-size mode))
+          (None [] (None))
+          (Some [layout]
+            (let [width (cast u64 (.width info)) height (cast u64 (.height info))
+                  stride (cast u64 (.stride info))]
+              (if (> stride (/ (/ (.framebuffer-size mode) 4) height))
+                  (None)
+                  (Some (Framebuffer :pixels (cast (ptr u32) (.framebuffer-base mode))
+                                     :width width :height height :stride stride
+                                     :layout layout :capacity (.framebuffer-size mode)))))))))))
+
+(defn fits-desktop? [(screen Framebuffer)] (-> bool)
+  (and (>= (.width screen) graphics/WIDTH) (>= (.height screen) graphics/HEIGHT)))
+
+(defn select-framebuffer! [(services (ptr BootServices)) (graphics (ptr GraphicsOutput))]
+  (-> (Option Framebuffer))
+  (block :result
+    (let [current (current-framebuffer graphics)
+          mode (.mode graphics)]
+      (match current
+        (Some [screen] (when (fits-desktop? screen) (return-from :result current)))
+        (None [] (do)))
+      (when (and (!= (cast u64 mode) 0) (<= (.max-mode mode) 1024))
+        (let [count (.max-mode mode)]
+          (for i (range 0 (cast i64 count))
+            (let [id (cast u32 i)
+                  (mut size) (: 0 u64)
+                  (mut info) (cast (ptr ModeInfo) 0)]
+              (when (= (call-ptr (.query-mode graphics) graphics id (mut size) (mut info)) 0)
+                (let [usable (match (mode-layout info size)
+                               (None [] false)
+                               (Some [_] (and (>= (.width info) graphics/WIDTH)
+                                              (>= (.height info) graphics/HEIGHT))))]
+                  (when (!= (cast u64 info) 0)
+                    (call-ptr (.free-pool services) (cast (ptr u8) info)))
+                  (when (and usable (= (call-ptr (.set-mode graphics) graphics id) 0))
+                    (match (current-framebuffer graphics)
+                      (None [] (do))
+                      (Some [screen]
+                        (when (fits-desktop? screen)
+                          (return-from :result (Some screen))))))))))))
+      (current-framebuffer graphics))))
+
+(defn efi-main [(image u64) (system-table (ptr SystemTable))] (-> u64)
+  (discover-platform! system-table)
+  (block
+    :result
+      (let [services (.boot-services system-table)
+            (mut guid)
+              (Guid
+                :first 0x9042a9de
+                :second 0x23dc
+                :third 0x4a38
+                :tail 0x6a5180d0de7afb96)
+            (mut graphics) (cast (ptr GraphicsOutput) 0)
+            status
+              (call-ptr (.locate-protocol services)
+                        (mut guid)
+                        (cast (ptr u8) 0)
+                        (mut graphics))]
+        (when (!= status 0) (return-from :result status))
+        (discover-pci-bars! services)
+        (clock/calibrate! (.stall services))
+        (let [screen (match (select-framebuffer! services graphics)
+                         (None [] (return-from :result UNSUPPORTED))
+                         (Some [found] found))]
+          (let [(mut dma) (: 0xffffffff u64)
+                status
+                  (call-ptr (.allocate-pages services)
+                            1
+                            LOADER-DATA
+                            (cast u64 (+ 7 xhci/PAGES))
+                            (mut dma))]
+            (when (!= status 0) (return-from :result status))
+            (let [(mut probe-pages) (: 0 u64)]
+              (when (= (call-ptr (.allocate-pages services) 0 LOADER-CODE 2 (mut probe-pages)) 0)
+                (live-probe/reserve! probe-pages)))
+            ; Ethernet, GPU and USB use disjoint DMA pages below 4 GiB.
+            (exit-firmware image
+                           services
+                           screen
+                           dma))))))

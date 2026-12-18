@@ -1,0 +1,457 @@
+(module amd-psp-device)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as primitive)
+(import "amd-discovery" :as discovery)
+(import "amd-cp-gfx" :as cp)
+(import "amd-vram" :as vram)
+(import "clock" :as clock)
+(import "amd-wait" :as amd-wait)
+(import "linux-gfx11" :as gfx)
+(import "linux-psp13" :as psp)
+(import "paging" :as paging)
+(import "physical-mapping" :as mapping)
+(import "physical-memory" :as memory)
+(import "dma-cache" :as cache)
+
+(export probe! probe-result! ProbeResult Scratch memory-window release-window! scratch-available? retain-scratch! pre-stop-rlc verify-mapping-search! verify-staging!)
+
+; Linux AMDGPU_MAX_USEC_TIMEOUT for the PSP ring control mailbox.
+(const MAILBOX-TIMEOUT-US (: 100000 u32))
+
+; Linux allocates its PSP firmware private buffer with 1 MiB alignment.
+(const STAGING-BYTES (: 0x100000 u64))
+(const QUEUE-BYTES (: 12288 u64))
+
+(defstruct Device [(mmio (ptr u32)) (words u64) (scratch u64)])
+(defstruct Registers [(base u32) (boot-tmr bool) (revision u8)])
+
+(defn read-register :cc (cc/NativeCc/C) [(context (ptr u8)) (register u32)] (-> u32)
+  (let [device (cast (ptr Device) context)]
+    (if (< (cast u64 register) (.words device))
+        (primitive/volatile-load u32 (index (.mmio device) (cast i64 register)))
+        0xffffffff)))
+
+(defn write-register! :cc (cc/NativeCc/C) [(context (ptr u8)) (register u32) (value u32)]
+  (-> void)
+  (let [device (cast (ptr Device) context)]
+    (when (< (cast u64 register) (.words device))
+      (primitive/volatile-store! (index (.mmio device) (cast i64 register)) value))))
+
+(defn unused-submit :cc (cc/NativeCc/C) [(context (ptr u8)) (words (ptr u32)) (count u32)]
+  (-> bool)
+  false)
+
+(defn delay! :cc (cc/NativeCc/C) [(context (ptr u8)) (microseconds u32)] (-> void)
+  (amd-wait/service!)
+  (clock/delay-us! microseconds))
+
+(defn publish-cache! :cc (cc/NativeCc/C) [(context (ptr u8))] (-> void)
+  (let [base (.scratch (cast (ptr Device) context))]
+    (cache/synchronize! base 4096)
+    (cache/synchronize! (+ base 4096) 1024)
+    (cache/synchronize! (+ base 8192) 4)))
+
+(defn reap-cache! :cc (cc/NativeCc/C) [(context (ptr u8))] (-> void)
+  (let [base (.scratch (cast (ptr Device) context))]
+    (cache/synchronize! (+ base 8192) 4)
+    (cache/synchronize! (+ base 4096 864) 20)))
+
+(defn retained-scratch [] (-> (ptr bool))
+  (primitive/alloc-static bool))
+
+(defn scratch-available? [] (-> bool)
+  (not (load (retained-scratch))))
+
+(defn retain-scratch! [] (-> void)
+  (store! (retained-scratch) true))
+
+(defstruct Scratch [(gpu u64) (physical u64) (cpu u64)])
+
+; Mapping types cannot be mixed in one scratch buffer. A preexisting
+; non-writable or non-identity mapping is unavailable for this purpose.
+(defn cpu-page-kind [(page u64)] (-> u8)
+  (cond (paging/writable-identity? page) 1
+        (paging/mapped? page) 0
+        :else 2))
+
+(defn next-mapping-candidate [(physical u64) (bytes u64) (kind u8)] (-> u64)
+  (block :result
+    (when (= kind 0) (return-from :result (+ physical 4096)))
+    (for i (range 1 (cast i64 (/ bytes 4096)))
+      (let [page (+ physical (* (cast u64 i) 4096))]
+        (when (!= (cpu-page-kind page) kind)
+          (return-from :result page))))
+    0))
+
+(defn verify-mapping-search! [] (-> bool)
+  (let [physical (memory/allocate! 2 0x200000 0x100000000)]
+    (if (= physical 0)
+        false
+        (let [alias (mapping/map! (+ physical 4096) 1 6)
+              valid (and (!= alias 0)
+                         (= (cpu-page-kind physical) 1)
+                         (= (cpu-page-kind (- alias 4096)) 2)
+                         (= (cpu-page-kind alias) 0)
+                         (= (next-mapping-candidate (- alias 4096) 12288 2) alias)
+                         (= (next-mapping-candidate alias 12288 0) (+ alias 4096))
+                         (= (next-mapping-candidate (+ alias 4096) 12288 2) 0))
+              unmapped (and (!= alias 0) (mapping/unmap! alias))
+              released (memory/release! physical)]
+          (and valid unmapped released)))))
+
+(defn release-window! [(scratch Scratch)] (-> void)
+  (when (and (scratch-available?) (!= (.cpu scratch) (.physical scratch)))
+    (mapping/unmap! (.cpu scratch))))
+
+(defn trusted-vram [] (-> (ptr vram/Range))
+  (primitive/alloc-static vram/Range))
+
+(defn find-device-vram [(aperture vram/Aperture) (excluded (slice vram/Range))
+                         (bytes u64) (alignment u64) (start u64)] (-> (Option vram/Range))
+  (block :result
+    (let [base (.physical-start aperture)
+          end (+ base (.size aperture))
+          (mut next) start]
+      (while (< next (.size aperture))
+        (match (vram/find-free-range-from (.size aperture) excluded bytes alignment next)
+          (None [] (break))
+          (Some [range]
+            (let [candidate (+ base (.offset range))
+                  backed (memory/device-address-at-or-after candidate bytes alignment end)]
+              (when (= backed 0) (break))
+              (when (= backed candidate) (return-from :result (Some range)))
+              (set! next (- backed base)))))))
+    (None)))
+
+; A separate region must survive ring teardown and cannot be reused as
+; graphics scratch, even when the PSP times out after SETUP_TMR.
+(defn reserve-trusted-vram! [(aperture vram/Aperture) (scanout vram/Range)
+                            (reserved u64) (scratch Scratch) (scratch-size u64) (bytes u64)]
+  (-> (Option vram/Buffer))
+  (if (or (= bytes 0) (!= (& bytes 4095) 0) (> bytes 0xffffffff)
+          (>= (vram/protected-tail reserved) (.size aperture))
+          (!= (.size (trusted-vram)) 0)
+          (!= (& (.gpu-start aperture) 0xfffff) 0)
+          (!= (& (.physical-start aperture) 0xfffff) 0))
+      (None)
+      (let [tail (vram/protected-tail reserved)
+            excluded (: [scanout
+                    (vram/Range :offset 0 :size 4096)
+                    (vram/Range :offset (- (.size aperture) tail) :size tail)
+                    (vram/Range :offset (- (.gpu scratch) (.gpu-start aperture)) :size scratch-size)]
+                    (slice vram/Range))]
+        (match (find-device-vram aperture excluded bytes 0x100000 0)
+          (None [] (None))
+          (Some [range]
+            (match (vram/buffer-addresses aperture (.offset range) bytes)
+              (None [] (None))
+              (Some [buffer]
+                (if (memory/device-reservation? (.physical buffer) bytes)
+                    (do (store! (trusted-vram) range) (Some buffer))
+                    (None)))))))))
+
+(defn aligned-memory-window [(aperture vram/Aperture) (scanout vram/Range)
+                             (reserved u64) (bytes u64) (alignment u64)] (-> (Option Scratch))
+  (block :result
+    (when (or (>= (vram/protected-tail reserved) (.size aperture))
+              (< bytes QUEUE-BYTES) (!= (& bytes 4095) 0)
+              (!= (& (| (.gpu-start aperture) (.physical-start aperture)) (- alignment 1)) 0))
+      (return-from :result (None)))
+    (let [tail (vram/protected-tail reserved)
+          excluded (: [scanout
+                      (vram/Range :offset 0 :size (if (= (.gpu-start aperture) 0) 4096 0))
+                      (vram/Range :offset (- (.size aperture) tail) :size tail)
+                      (load (trusted-vram))]
+                     (slice vram/Range))
+          (mut next) (: 0 u64)]
+      (while (< next (.size aperture))
+        (match (find-device-vram aperture excluded bytes alignment next)
+          (None [] (break))
+          (Some [range]
+            (let [physical (+ (.physical-start aperture) (.offset range))
+                  gpu (+ (.gpu-start aperture) (.offset range))
+                  kind (cpu-page-kind physical)
+                  candidate (next-mapping-candidate physical bytes kind)]
+              (when (= candidate 0)
+                (let [cpu (if (= kind 1) physical (mapping/map-framebuffer! physical (/ bytes 4096)))]
+                  (return-from :result
+                    (if (= cpu 0) (None) (Some (Scratch :gpu gpu :physical physical :cpu cpu))))))
+              (set! next (- candidate (.physical-start aperture))))))))
+    (None)))
+
+(defn memory-window [(aperture vram/Aperture) (scanout vram/Range)
+                     (reserved u64) (bytes u64)] (-> (Option Scratch))
+  (aligned-memory-window aperture scanout reserved bytes 4096))
+
+(defn submit! [(queue (ptr psp/CommandQueue)) (context (ptr u8))
+               (io (ptr gfx/RingIo)) (mp0 u32) (request (ptr u32))]
+  (-> psp/Completion)
+  (if (psp/queue-command! queue context io mp0 (fnptr-of publish-cache!)
+                          (slice::new request 256))
+      (psp/reap-command! queue context io (fnptr-of reap-cache!) 20000)
+      (psp/Completion/Invalid)))
+
+(defn accepted? [(completion psp/Completion)] (-> bool)
+  (match completion
+    (psp/Completion/Complete [status] (= status 0))
+    (_ false)))
+
+(defn rejected-firmware! [(kind u32) (status u32)] (-> (slice u8))
+  (let [out (cast (ptr u8) (primitive/alloc-static (array u8 48)))
+        template "Radeon PSP firmware type 00 status 00000000"
+        digits "0123456789ABCDEF"]
+    (for i (range 0 (len template))
+      (store! (index out i) (get template i)))
+    (for i (range 0 2)
+      (let [digit (& (>> kind (cast u32 (* (- 1 i) 4))) 15)]
+        (store! (index out (+ 25 i)) (get digits (cast i64 digit)))))
+    (for i (range 0 8)
+      (let [digit (& (>> status (cast u32 (* (- 7 i) 4))) 15)]
+        (store! (index out (+ 35 i)) (get digits (cast i64 digit)))))
+    (slice::new out (len template))))
+
+(defn firmware-upload-status! [(kind u32) (completion psp/Completion)] (-> (slice u8))
+  (match completion
+    (psp/Completion/Complete [status] (if (= status 0) "" (rejected-firmware! kind status)))
+    (psp/Completion/Pending [] "Radeon PSP firmware upload fence timed out")
+    (psp/Completion/Invalid [] "Radeon PSP firmware upload queue rejected the command")))
+
+(defn copy-stage! [(dest (ptr u8)) (data (slice u8))] (-> bool)
+  (let [bytes (len data)]
+    (if (or (= bytes 0) (> (cast u64 bytes) STAGING-BYTES))
+        false
+        (do
+          ; Linux psp_copy_fw clears the private buffer before each upload.
+          (let [words (cast (ptr u64) dest)]
+            (for i (range 0 (cast i64 (/ STAGING-BYTES 8)))
+              (primitive/volatile-store! (index words i) (: 0 u64))))
+          (for i (range 0 bytes)
+            (primitive/volatile-store! (index dest i) (get data i)))
+          (cache/synchronize! (cast u64 dest) STAGING-BYTES)
+          true))))
+
+(defn verify-staging! [] (-> bool)
+  (let [stage (cast (ptr u8) (primitive/alloc-static (array u64 131072)))
+        last (index stage (- (cast i64 STAGING-BYTES) 1))]
+    (primitive/volatile-store! last (: 255 u8))
+    (and (not (copy-stage! stage (zeroed (slice u8))))
+         (copy-stage! stage (: [11 22 33] (slice u8)))
+         (= (primitive/volatile-load u8 last) 0)
+         (copy-stage! stage (: [44] (slice u8)))
+         (= (primitive/volatile-load u8 stage) 44)
+         (= (primitive/volatile-load u8 (index stage 1)) 0)
+         (= (primitive/volatile-load u8 (index stage 2)) 0)
+         (= (tmr-allocation-bytes 0) 0)
+         (= (tmr-allocation-bytes 0x4000123) 0x4001000)
+         (= (tmr-allocation-failure! 0x4000123) "Radeon PSP no trusted VRAM for TOC size 04000123")
+         (= (firmware-upload-status! 68 (psp/Completion/Complete 0)) "")
+         (= (firmware-upload-status! 68 (psp/Completion/Complete 0xabcd000f))
+            "Radeon PSP firmware type 44 status ABCD000F")
+         (= (firmware-upload-status! 68 (psp/Completion/Pending))
+            "Radeon PSP firmware upload fence timed out"))))
+
+(defstruct FirmwareSetup [(toc (slice u8)) (aperture vram/Aperture)
+                          (scanout vram/Range) (reserved u64)])
+
+(defn tmr-allocation-bytes [(requested u32)] (-> u64)
+  (& (+ (cast u64 requested) 4095) 0xfffffffffffff000))
+
+(defn tmr-allocation-failure! [(requested u32)] (-> (slice u8))
+  (let [out (cast (ptr u8) (primitive/alloc-static (array u8 64)))
+        label "Radeon PSP no trusted VRAM for TOC size "
+        digits "0123456789ABCDEF"]
+    (for i (range 0 (len label))
+      (store! (index out i) (get label i)))
+    (for i (range 0 8)
+      (let [digit (& (>> requested (cast u32 (* (- 7 i) 4))) 15)]
+        (store! (index out (+ (len label) i)) (get digits (cast i64 digit)))))
+    (slice::new out (+ (len label) 8))))
+
+(defn setup-trusted-vram! [(queue (ptr psp/CommandQueue)) (context (ptr u8))
+                           (io (ptr gfx/RingIo)) (mp0 u32) (request (ptr u32))
+                           (buffer Scratch) (setup FirmwareSetup)] (-> (slice u8))
+  (block :result
+    (let [toc (.toc setup)]
+      (when (= (len toc) 0)
+        (return-from :result
+          (if (and (psp/boot-tmr-command! request 256)
+                   (accepted? (submit! queue context io mp0 request)))
+              ""
+              "Native PSP boot-time trusted memory setup failed")))
+      (when (not (and (copy-stage! (cast (ptr u8) (+ (.cpu buffer) STAGING-BYTES)) toc)
+                      (psp/load-toc-command! request 256 (+ (.gpu buffer) STAGING-BYTES) (cast u32 (len toc)))
+                      (accepted? (submit! queue context io mp0 request))))
+        (return-from :result "Native PSP rejected the firmware table"))
+      (let [requested (psp/returned-tmr-size queue)
+            bytes (tmr-allocation-bytes requested)
+            _ (when (or (= bytes 0) (> bytes 0xffffffff))
+                  (return-from :result "Radeon PSP returned an invalid trusted memory size"))
+            trusted (match (reserve-trusted-vram! (.aperture setup) (.scanout setup)
+                                                 (.reserved setup) buffer (* STAGING-BYTES 2) bytes)
+                      (None [] (return-from :result (tmr-allocation-failure! requested)))
+                      (Some [found] found))]
+        (if (and (psp/setup-tmr-command! request 256 (.gpu trusted) (.physical trusted) (cast u32 bytes))
+                 (accepted? (submit! queue context io mp0 request)))
+            ""
+            "Native PSP rejected the trusted VRAM setup")))))
+
+(defsum ProbeResult (Uploaded) (Status [(message (slice u8))]))
+
+(defn load-gfx-firmware! [(queue (ptr psp/CommandQueue)) (context (ptr u8))
+                         (io (ptr gfx/RingIo)) (mp0 u32) (request (ptr u32))
+                         (buffer Scratch) (staging-size u64) (setup FirmwareSetup)] (-> ProbeResult)
+  (block :result
+    (let [error (setup-trusted-vram! queue context io mp0 request buffer setup)]
+      (when (!= error "") (return-from :result (Status error))))
+    (let [dest (cast (ptr u8) (+ (.cpu buffer) STAGING-BYTES))
+          gpu (+ (.gpu buffer) STAGING-BYTES)]
+      (for kind gfx/PSP-FIRMWARE-KINDS
+        (when (and (= kind 5) (> (len (.toc setup)) 0)) (continue))
+        (match (gfx/embedded-psp-part kind)
+          (None [] (return-from :result (Status "Native PSP firmware bundle invalid")))
+          (Some [data]
+            (let [size (len data)]
+              (when (> (cast u64 size) staging-size)
+                (return-from :result (Status "Native PSP firmware staging limit exceeded")))
+              (when (> size 0)
+                (when (not (and (copy-stage! dest data)
+                                (psp/load-firmware-command! request 256 gpu (cast u32 size) kind)))
+                  (return-from :result (Status "Radeon PSP firmware staging command invalid")))
+                (let [status (firmware-upload-status! kind (submit! queue context io mp0 request))]
+                  (when (!= status "") (return-from :result (Status status))))))))))
+
+    (when (> (len (.toc setup)) 0)
+      (psp/autoload-command! request)
+      (when (not (accepted? (submit! queue context io mp0 request)))
+        (return-from :result (Status "Native PSP rejected RLC firmware autoload"))))
+    (Uploaded)))
+
+(defn pre-stop-rlc-state [] (-> (ptr u32))
+  (primitive/alloc-static u32))
+
+(defn pre-stop-rlc [] (-> u32)
+  (load (pre-stop-rlc-state)))
+
+(defn run-ring! [(device (ptr Device)) (mp0 u32) (buffer Scratch)
+                  (staging-size u64) (setup FirmwareSetup) (graphics (Option cp/Registers))]
+  (-> ProbeResult)
+  (block :result
+    (let [context (cast (ptr u8) device)
+          status (read-register context (+ mp0 0x80))
+          sos (read-register context (+ mp0 0x91))]
+      (when (or (= sos 0) (= sos 0xffffffff) (= status 0xffffffff)
+                (!= (& status 0x8000ffff) 0x80000000)
+                (!= (read-register context (+ mp0 0x87)) 0))
+        (return-from :result (Status "Native PSP secure OS or idle mailbox unavailable")))
+      (let [cpu (.cpu buffer) gpu (.gpu buffer)
+            ring (cast (ptr u32) cpu)
+            command (cast (ptr u32) (+ cpu 4096))
+            fence (cast (ptr u32) (+ cpu 8192))
+            (mut io) (gfx/RingIo :read (fnptr-of read-register) :write (fnptr-of write-register!)
+                                 :submit (fnptr-of unused-submit) :delay (fnptr-of delay!))
+            (mut queue) (psp/CommandQueue :ring ring :command command :fence fence
+                                          :command-gpu (+ gpu 4096) :fence-gpu (+ gpu 8192)
+                                          :sequence 0 :in-flight false)
+            request (cast (ptr u32) (primitive/alloc-static (array u32 256)))]
+        (for i (range 0 1024) (primitive/volatile-store! (index ring i) (: 0 u32)))
+        (cache/synchronize! cpu 4096)
+        ; Retain the scratch range on any uncertain mailbox ownership.
+        (retain-scratch!)
+        (when (!= (psp/create-ring! context (mut io) mp0 gpu 4096 MAILBOX-TIMEOUT-US) 0)
+          (return-from :result (Status "Native PSP ring creation failed")))
+        (let [result
+                (if (> staging-size 0)
+                    (load-gfx-firmware! (mut queue) context (mut io) mp0 request buffer staging-size setup)
+                    (do
+                      (for i (range 0 256) (store! (index request i) (: 0 u32)))
+                      (store! (index request 0) (: 1024 u32))
+                      (store! (index request 1) (: 1 u32))
+                      ; Linux psp_get_fw_attestation_records_addr queries an address.
+                      (store! (index request 2) (: 15 u32))
+                      (Status (match (submit! (mut queue) context (mut io) mp0 request)
+                        (psp/Completion/Complete [status]
+                          (if (= status 0)
+                              "Native PSP completed a firmware query"
+                              "Native PSP completed a firmware query with an error status"))
+                        (psp/Completion/Pending [] "Native PSP firmware query timed out")
+                        (_ "Native PSP rejected the command buffer")))))]
+          (match result
+            (Uploaded []
+              (match graphics
+                (None [] (store! (pre-stop-rlc-state) (: 0xffffffff u32)))
+                (Some [registers]
+                  (cp/wait-ready! registers 1000)
+                  (store! (pre-stop-rlc-state) (.rlc (cp/firmware-status-registers registers))))))
+            (_ (do)))
+          (when (!= (psp/stop-ring! context (mut io) mp0 MAILBOX-TIMEOUT-US) 0)
+            (return-from :result (Status "Native PSP ring stop failed; VRAM scratch retained")))
+          ; Only clear our ring size after the PSP acknowledges teardown.
+          ; Firmware or a timed-out ring keeps the ownership marker intact.
+          (write-register! context (+ mp0 0x87) 0)
+          (store! (retained-scratch) false)
+          result)))))
+
+(defn psp-registers [(table (slice u8)) (words u64)] (-> (Option Registers))
+  (match (discovery/find-ip table 0 255 0)
+    (None [] (None))
+    (Some [ip]
+      (if (or (and (= (.major ip) 13) (= (.minor ip) 0)
+                   (or (= (.revision ip) 14) (= (.revision ip) 15)))
+              (and (= (.major ip) 14) (= (.minor ip) 0)
+                   (or (= (.revision ip) 0) (= (.revision ip) 1) (= (.revision ip) 4))))
+          (match (discovery/register-base ip 0)
+            (None [] (None))
+            (Some [base]
+              (if (and (< base 0xffffff6e) (> words 0x91) (< base (- words 0x91)))
+                  (Some (Registers :base (cast u32 base) :boot-tmr (= (.major ip) 13) :revision (.revision ip)))
+                  (None))))
+          (None)))))
+
+(defn probe-result! [(window u64) (bytes u64) (reserved (Option u64))
+              (bar u64) (bar-size u64) (load-firmware bool)] (-> ProbeResult)
+  (block :result
+    (when (not (scratch-available?)) (return-from :result (Status "Native PSP scratch remains reserved")))
+    (match (gfx/read-discovery! window bytes)
+      (gfx/Discovery/Unavailable [reason] (Status reason))
+      (gfx/Discovery/Read [table vram-bytes]
+        (let [words (/ bytes 4)
+              mmio (cast (ptr u32) window)
+              psp (match (psp-registers table words)
+                    (None [] (return-from :result (Status "Native PSP IP registers unavailable")))
+                    (Some [registers] registers))
+              staging-size (if load-firmware (gfx/firmware-staging-size) (: 0 u64))
+              toc (if (and load-firmware (not (.boot-tmr psp)))
+                      (gfx/embedded-psp-toc (.revision psp))
+                      (zeroed (slice u8)))
+              _ (when (and load-firmware (not (.boot-tmr psp)) (= (len toc) 0))
+                  (return-from :result (Status "Native PSP needs its matching firmware table")))
+              _ (when (> (cast u64 (len toc)) staging-size)
+                  (return-from :result (Status "Native PSP firmware table exceeds staging size")))
+              _ (when (and load-firmware (or (= staging-size 0) (> staging-size STAGING-BYTES)))
+                  (return-from :result (Status "Native PSP needs valid GFX firmware")))
+              aperture (match (vram/read-aperture mmio words table vram-bytes)
+                         (None [] (return-from :result (Status "Native PSP VRAM aperture unavailable")))
+                         (Some [range] range))
+              scanout (match (gfx/preserve-scanout aperture bar bar-size)
+                        (None [] (return-from :result (Status "Native PSP needs a known GOP reservation")))
+                        (Some [range] range))
+              reserved-size (match reserved
+                              (None [] (return-from :result (Status "Native PSP firmware VRAM reservation unknown")))
+                              (Some [size] size))
+              buffer (match (if load-firmware
+                                (aligned-memory-window aperture scanout reserved-size (* STAGING-BYTES 2) STAGING-BYTES)
+                                (memory-window aperture scanout reserved-size QUEUE-BYTES))
+                       (None [] (return-from :result (Status "Native PSP VRAM scratch unavailable")))
+                       (Some [range] range))
+              (mut device) (Device :mmio mmio :words words :scratch (.cpu buffer))]
+          (let [result (run-ring! (mut device) (.base psp) buffer staging-size
+                                  (FirmwareSetup :toc toc :aperture aperture :scanout scanout :reserved reserved-size)
+                                  (cp/registers mmio words table))]
+            (release-window! buffer)
+            result))))))
+
+(defn probe! [(window u64) (bytes u64) (reserved (Option u64))
+              (bar u64) (bar-size u64) (load-firmware bool)] (-> (slice u8))
+  (match (probe-result! window bytes reserved bar bar-size load-firmware)
+    (Uploaded [] "Native PSP completed the GFX firmware upload")
+    (Status [status] status)))

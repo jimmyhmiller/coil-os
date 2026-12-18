@@ -1,0 +1,80 @@
+(module amd-discovery)
+
+(export IpBlock find-ip register-base)
+
+(defstruct IpBlock
+  [(major u8) (minor u8) (revision u8) (stride i64) (addresses (slice u8))])
+
+(defn le [(bytes (slice u8)) (offset i64) (length i64)] (-> u64)
+  (let [(mut result) (: 0 u64)]
+    (for i (range 0 length)
+      (set! result
+            (| result
+               (<< (cast u64 (get bytes (+ offset i)))
+                   (cast u64 (* i 8))))))
+    result))
+
+(defn checksum [(bytes (slice u8)) (first i64) (end i64)] (-> u16)
+  (let [(mut result) (: 0 u16)]
+    (for i (range first end) (set! result (+ result (cast u16 (get bytes i)))))
+    result))
+
+(defn find-ip [(bytes (slice u8)) (die u16) (hardware u16) (instance u8)]
+  (-> (Option IpBlock))
+  (block :result
+    (when (or (< (len bytes) 60) (!= (le bytes 0 4) 0x28211407))
+      (return-from :result (None)))
+    (let [length (cast i64 (le bytes 10 2))
+          table (cast i64 (le bytes 12 2))]
+      (when (or (> length (len bytes))
+                (< table 60)
+                (> (+ table 80) length)
+                (!= (checksum bytes 10 length) (cast u16 (le bytes 8 2)))
+                (!= (le bytes table 4) 0x53445049))
+        (return-from :result (None)))
+      (let [version (le bytes (+ table 4) 2)
+            end (+ table (cast i64 (le bytes (+ table 6) 2)))
+            dies (le bytes (+ table 12) 2)
+            stride
+              (if (and (= version 4) (!= (& (get bytes (+ table 78)) 1) 0)) 8 4)]
+        (when (or (< version 1)
+                  (> version 4)
+                  (< end (+ table 80))
+                  (> end length)
+                  (> dies 16)
+                  (>= (cast u64 die) dies)
+                  (!= (checksum bytes table end) (cast u16 (le bytes 14 2))))
+          (return-from :result (None)))
+        (let [entry (+ table 14 (* (cast i64 die) 4))
+              at (cast i64 (le bytes (+ entry 2) 2))]
+          (when (or (< at (+ table 80))
+                    (> (+ at 4) end)
+                    (!= (le bytes entry 2) (cast u64 die))
+                    (!= (le bytes at 2) (cast u64 die)))
+            (return-from :result (None)))
+          (let [count (cast i64 (le bytes (+ at 2) 2))
+                (mut offset) (+ at 4)]
+            (for i (range 0 count)
+              (when (> (+ offset 8) end) (return-from :result (None)))
+              (let [size (* stride (cast i64 (get bytes (+ offset 3))))
+                    data (+ offset 8)]
+                (when (> (+ data size) end) (return-from :result (None)))
+                (when (and (= (le bytes offset 2) (cast u64 hardware))
+                           (= (get bytes (+ offset 2)) instance))
+                  (return-from
+                    :result
+                      (Some (IpBlock
+                              :major (get bytes (+ offset 4))
+                              :minor (get bytes (+ offset 5))
+                              :revision (get bytes (+ offset 6))
+                              :stride stride
+                              :addresses
+                                (slice::new (index (slice::data bytes) data)
+                                            size)))))
+                (set! offset (+ data size))))))))
+    (None)))
+
+(defn register-base [(ip IpBlock) (segment i64)] (-> (Option u64))
+  (if (and (>= segment 0) (< segment (/ (len (.addresses ip)) (.stride ip))))
+      (Some (le (.addresses ip) (* segment (.stride ip)) (.stride ip)))
+      (None)))

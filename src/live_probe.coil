@@ -1,0 +1,72 @@
+(module live-probe)
+
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as primitive)
+(import "paging" :as paging)
+(import "physical-mapping" :as mapping)
+(import "physical-memory" :as memory)
+
+(export reserve! install! failure run)
+
+(defstruct Probe [(page u64) (entry u64) (reserved u64) (failure (slice u8))])
+
+(defn active [] (-> (ptr Probe))
+  (primitive/alloc-static Probe))
+
+(defn reserve! [(base u64)] (-> void)
+  (set! (.reserved (active)) base))
+
+(defn failure [] (-> (slice u8))
+  (.failure (active)))
+
+(defn stage! [(page u64) (code (slice u8))] (-> void)
+  (let [out (cast (ptr u8) page)]
+    (for i (range 0 (len code))
+      (store! (index out i) (get code i)))
+    (for i (range (len code) 4096)
+      (store! (index out i) (: 0xcc u8)))))
+
+; Installation and calls are serialized by the kernel's main loop.
+(defn install! [(code (slice u8))] (-> bool)
+  (block :result
+    (when (or (= (len code) 0) (> (len code) 4096))
+      (return-from :result false))
+    (let [state (active)
+          reserved (.reserved state)
+          next (if (= (.entry state) reserved) (+ reserved 4096) reserved)]
+      (set! (.failure state) "")
+      (when (and (= (.page state) 0) (!= reserved 0) (paging/writable-identity? next) (paging/executable? next))
+        (stage! next code)
+        (set! (.entry state) next)
+        (return-from :result true))
+      (let [page (memory/allocate! 1 4096 0x0000800000000000)]
+        (when (= page 0)
+          (set! (.failure state) "Live probe RAM allocation failed")
+          (return-from :result false))
+        (stage! page code)
+        (let [entry (mapping/map-code-page! page)]
+          (when (or (= entry 0) (not (paging/executable? entry)))
+            (if (= entry 0)
+                (set! (.failure state) (mapping/map-failure))
+                (do
+                  (set! (.failure state) "Live probe page alias is non-executable")
+                  (mapping/unmap! entry)
+                  (do)))
+            (memory/release! page)
+            (return-from :result false))
+          (when (!= (.page state) 0)
+            (when (not (mapping/unmap! (.entry state)))
+              (set! (.failure state) "Could not release previous live probe alias")
+              (mapping/unmap! entry)
+              (memory/release! page)
+              (return-from :result false))
+            (memory/release! (.page state)))
+          (set! (.page state) page)
+          (set! (.entry state) entry)
+          true)))))
+
+(defn run [(argument u64)] (-> (Option u64))
+  (let [entry (.entry (active))]
+    (if (= entry 0)
+        (None)
+        (Some (call-ptr (cast (fnptr (cc/NativeCc/C) [u64] u64) (cast (ptr u8) entry)) argument)))))

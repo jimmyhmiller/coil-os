@@ -1,0 +1,439 @@
+(module linux-gfx11)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as primitive)
+(import "amd-firmware" :as firmware)
+(import "amd-pm4" :as pm4)
+(import "amd-cp-gfx" :as cp)
+(import "amd-discovery" :as discovery)
+(import "amd-vram" :as vram)
+(import "display" :as display)
+(import "clock" :as clock)
+(import "amd-wait" :as amd-wait)
+(import "amd-vm-hub" :as hub)
+(import "serial" :as serial)
+(import "physical-memory" :as memory)
+
+(export RingIo ring-test! NativeRing native-ring-test! clear-state! verify! verify-firmware! discovery-status! embedded-psp-part embedded-psp-toc PSP-FIRMWARE-KINDS firmware-staging-size read-discovery! Discovery preserve-scanout)
+
+(defstruct RingIo
+  [(read (fnptr (cc/NativeCc/C) [(ptr u8) u32] u32))
+   (write (fnptr (cc/NativeCc/C) [(ptr u8) u32 u32] void))
+   (submit (fnptr (cc/NativeCc/C) [(ptr u8) (ptr u32) u32] bool))
+   (delay (fnptr (cc/NativeCc/C) [(ptr u8) u32] void))])
+
+(extern ring-test!
+        :cc
+        (cc/NativeCc/C)
+        :as
+        "coil_linux_gfx11_ring_test"
+        [(ptr u8) (ptr RingIo) u32 u32 u32]
+        (-> i32))
+
+(extern clear-state! :cc (cc/NativeCc/C) :as "coil_linux_gfx11_clear_state"
+        [(ptr u32) u32 u32 u32] (-> u32))
+
+(defn verify-clear-state! [] (-> bool)
+  (let [out (cast (ptr u32) (primitive/alloc-static (array u32 1024)))]
+    (store! (index out 0) (: 0x76543210 u32))
+    (and (= (clear-state! out 959 0xa0d7 0x123) 0)
+         (= (load (index out 0)) 0x76543210)
+         (= (clear-state! out 1024 0xa0d7 0x123) 960)
+         (= (load (index out 0)) 0xc0004a00)
+         (= (load (index out 1)) 0x20000000)
+         (= (load (index out 2)) 0xc0012800)
+         (= (load (index out 5)) 0xc0d76900)
+         (= (load (index out 6)) 0)
+         (= (load (index out 953)) 0xc0016900)
+         (= (load (index out 954)) 0xd7)
+         (= (load (index out 955)) 0x123)
+         (= (load (index out 956)) 0xc0004a00)
+         (= (load (index out 957)) 0x30000000)
+         (= (load (index out 958)) 0xc0001200)
+         (= (load (index out 959)) 0))))
+
+(defstruct NativeRing
+  [(mmio (ptr u32)) (first-register u32) (register-words u32) (packets pm4/Ring)])
+
+(defn native-read :cc (cc/NativeCc/C) [(context (ptr u8)) (reg u32)] (-> u32)
+  (let [state (cast (ptr NativeRing) context)
+        first (.first-register state)]
+    (if (and (>= reg first) (< (- reg first) (.register-words state)))
+        (primitive/volatile-load u32 (index (.mmio state) (cast i64 (- reg first))))
+        0xffffffff)))
+
+(defn native-write! :cc (cc/NativeCc/C) [(context (ptr u8)) (reg u32) (value u32)]
+  (-> void)
+  (let [state (cast (ptr NativeRing) context)
+        first (.first-register state)]
+    (when (and (>= reg first) (< (- reg first) (.register-words state)))
+      (primitive/volatile-store! (index (.mmio state) (cast i64 (- reg first))) value))))
+
+(defn native-submit! :cc (cc/NativeCc/C) [(context (ptr u8)) (packet (ptr u32)) (count u32)]
+  (-> bool)
+  (pm4/submit! (field (cast (ptr NativeRing) context) packets)
+               (slice::new packet (cast i64 count))))
+
+(defn native-delay! :cc (cc/NativeCc/C) [(context (ptr u8)) (microseconds u32)] (-> void)
+  (amd-wait/service!)
+  (clock/delay-us! microseconds))
+
+; The caller owns an initialized, idle GPU ring and writable scratch
+; register. A kick goes through the unchanged Linux GFX11 ring test.
+(defn native-ring-test! [(state (ptr NativeRing))
+                         (type u32) (scratch u32) (timeout u32)] (-> i32)
+  (if (or (< scratch (.first-register state))
+          (>= (- scratch (.first-register state)) (.register-words state)))
+      -22
+      (let [(mut io)
+              (RingIo :read (fnptr-of native-read) :write (fnptr-of native-write!)
+                      :submit (fnptr-of native-submit!) :delay (fnptr-of native-delay!))]
+        (ring-test! (cast (ptr u8) state) (mut io) type scratch timeout))))
+
+(defn verify-native-transport! [] (-> bool)
+  (let [packets (cast (ptr u32) (primitive/alloc-static (array u32 512)))
+        (mut scratch) (: 0 u32)
+        (mut rptr) (: 0 u32)
+        (mut wptr) (: 0 u64)
+        (mut doorbell) (: 0 u64)
+        (mut native)
+          (NativeRing
+            :mmio (cast (ptr u32) (mut scratch))
+            :first-register 0xc040 :register-words 1
+            :packets (pm4/Ring :words packets :capacity 512 :producer 0 :retired (None)
+                               :consumer (cast (ptr u32) (mut rptr))
+                               :producer-writeback (cast (ptr u64) (mut wptr))
+                               :write-pointer (pm4/WritePointer/Doorbell (cast (ptr u64) (mut doorbell)))))]
+    (and (= (native-ring-test! (mut native) 0 0xc041 2) -22)
+         (= doorbell 0)
+         ; The fixture has no GPU consumer. The Linux readback must time out.
+         (= (native-ring-test! (mut native) 0 0xc040 2) -110)
+         (= (load (index packets 0)) 0xc0017900)
+         (= (load (index packets 1)) 0x40)
+         (= (load (index packets 2)) 0xdeadbeef)
+         (= doorbell 256)
+         (= wptr 256)
+         (let [ring (cast (ptr pm4/Ring) (field (mut native) packets))
+               (mut low) (: 0 u32)
+               (mut high) (: 0 u32)]
+           (set! (.producer ring) 0xffffff00)
+           (set! rptr 0xffffff00)
+           (set! (.write-pointer ring)
+                 (pm4/WritePointer/RegisterPointer (cast (ptr u32) (mut low)) (cast (ptr u32) (mut high))))
+           (and (= (native-ring-test! (mut native) 0 0xc040 2) -110)
+                (= low 0) (= high 1) (= wptr 0x100000000))))))
+
+(defstruct Fixture [(type u32) (scratch u32) (deliver bool)])
+
+(defn read-scratch :cc (cc/NativeCc/C) [(context (ptr u8)) (reg u32)] (-> u32)
+  (if (= reg 0xc040) (.scratch (cast (ptr Fixture) context)) 0))
+
+(defn write-scratch! :cc (cc/NativeCc/C) [(context (ptr u8)) (reg u32) (value u32)]
+  (-> void)
+  (when (= reg 0xc040)
+    (set! (.scratch (cast (ptr Fixture) context)) value)))
+
+(defn submit-test! :cc (cc/NativeCc/C) [(context (ptr u8)) (packet (ptr u32)) (size u32)]
+  (-> bool)
+  (let [state (cast (ptr Fixture) context)
+        valid
+          (if (= (.type state) 1)
+              (and (= size 5)
+                   (= (load (index packet 0)) 0xc0033700)
+                   (= (load (index packet 1)) 0x10000)
+                   (= (load (index packet 2)) 0xc040)
+                   (= (load (index packet 3)) 0)
+                   (= (load (index packet 4)) 0xdeadbeef))
+              (and (= size 3)
+                   (= (load (index packet 0)) 0xc0017900)
+                   (= (load (index packet 1)) 0x40)
+                   (= (load (index packet 2)) 0xdeadbeef)))]
+    (when (and valid (.deliver state)) (set! (.scratch state) 0xdeadbeef))
+    valid))
+
+(defn test-delay! :cc (cc/NativeCc/C) [(context (ptr u8)) (microseconds u32)] (-> void)
+  (do))
+
+(defn verify! [] (-> bool)
+  (let [(mut state)
+          (Fixture
+            :scratch 0
+            :type 0
+            :deliver true)
+        context (cast (ptr u8) (mut state))
+        (mut io)
+          (RingIo
+            :read (fnptr-of read-scratch)
+            :write (fnptr-of write-scratch!)
+            :submit (fnptr-of submit-test!)
+            :delay (fnptr-of test-delay!))]
+    (and (= (ring-test! context (mut io) 0 0xc040 2) 0)
+         (do
+           (set! (.type state) 1)
+           (= (ring-test! context (mut io) 1 0xc040 2) 0))
+         (do
+           (set! (.deliver state) false)
+           (= (ring-test! context (mut io) 1 0xc040 2) -110))
+         (verify-clear-state!)
+         (cp/verify!)
+         (pm4/verify!)
+         (verify-native-transport!)
+         (verify-scanout-reservation!))))
+
+(extern firmware-address
+        :cc
+        (cc/NativeCc/C)
+        :as
+        "coil_gfx11_firmware_address"
+        [u32]
+        (-> (ptr u8)))
+
+(extern firmware-size
+        :cc
+        (cc/NativeCc/C)
+        :as
+        "coil_gfx11_firmware_size"
+        [u32]
+        (-> u32))
+
+(defn embedded-blob [(id u32)] (-> (slice u8))
+  (slice::new (firmware-address id) (cast i64 (firmware-size id))))
+
+(export embedded-mes-entry)
+
+(defn embedded-mes-entry [(pipe u32)] (-> u64)
+  (if (<= pipe 1) (firmware/mes-entry (embedded-blob (+ 8 pipe))) 0))
+
+(defn embedded-psp-toc [(revision u8)] (-> (slice u8))
+  (case revision
+    0 (firmware/toc-payload (embedded-blob 4))
+    1 (firmware/toc-payload (embedded-blob 5))
+    4 (firmware/toc-payload (embedded-blob 6))
+    (zeroed (slice u8))))
+
+(defn embedded-psp-part [(kind u32)] (-> (Option (slice u8)))
+  (cond (or (= kind 71) (= kind 72))
+          (firmware/sdma-part (embedded-blob 10) (= kind 72))
+        (or (= kind 1) (= kind 2))
+          (let [data (firmware/payload (embedded-blob (if (= kind 1) 1 0)) 1)]
+            (if (= (len data) 0) (None) (Some data)))
+        (or (= kind 4) (= kind 5))
+          (firmware/mec-part (embedded-blob 2) (= kind 5))
+        (or (= kind 33) (= kind 34))
+          (firmware/mes-part (embedded-blob 8) (= kind 34))
+        (or (= kind 81) (= kind 82))
+          (firmware/mes-part (embedded-blob 9) (= kind 82))
+        (or (= kind 68) (= kind 69))
+          (firmware/imu-part (embedded-blob 7) (= kind 69))
+        :else (firmware/rlc-part (embedded-blob 3) kind)))
+
+; Follow Linux's AMDGPU_UCODE_ID ordering for the segments we upload.
+; RLC_G is last because it precedes the RLC autoload command.
+(const PSP-FIRMWARE-KINDS (: [71 72 2 1 4 5 33 34 81 82 68 69 22 20 21 26 48 25 7 8] (slice u32)))
+
+(defn firmware-staging-size [] (-> u64)
+  (block :result
+    (let [(mut bytes) (: 0 u64)]
+      (for kind PSP-FIRMWARE-KINDS
+        (match (embedded-psp-part kind)
+          (None [] (return-from :result 0))
+          (Some [data]
+            (let [size (cast u64 (len data))]
+              (when (> size bytes) (set! bytes size))))))
+      (& (+ bytes 4095) 0xfffffffffffff000))))
+
+(defn verify-firmware! [] (-> (slice u8))
+  (block :result
+    (when (= (firmware-size 0) 0)
+      (return-from :result "No Strix Halo GFX firmware embedded"))
+    (for id (: [4 5 6] (slice u32))
+      (let [toc (embedded-blob id)]
+        (when (and (> (len toc) 0) (= (len (firmware/toc-payload toc)) 0))
+          (return-from :result "Invalid PSP firmware table"))))
+    (for kind PSP-FIRMWARE-KINDS
+      (match (embedded-psp-part kind)
+        (None [] (return-from :result "Invalid Strix Halo GFX firmware"))
+        (Some [data]
+          (when (> (len data) 0)
+            (let [pages (cast u64 (/ (+ (len data) 4095) 4096))
+                  address (memory/allocate! pages 65536 0x100000000)]
+              (when (= address 0)
+                (return-from :result "Strix Halo GFX firmware staging allocation failed"))
+              (let [destination (cast (ptr u8) address)]
+                (for offset (range 0 (len data))
+                  (primitive/volatile-store! (index destination offset) (get data offset)))
+                (let [equal (= (slice::new destination (len data)) data)
+                      released (memory/release! address)]
+                  (when (not (and equal released))
+                    (return-from :result "Strix Halo GFX firmware staging failed")))))))))
+    "Strix Halo GFX firmware staged in CPU memory"))
+
+(defn print-address! [(value u64)] (-> void)
+  (serial/text! "0x")
+  (for i (range 0 8)
+    (serial/hex! (cast u8 (>> value (cast u64 (* (- 7 i) 8)))))))
+
+(defn report-hubs! [(table (slice u8)) (words u64)] (-> void)
+  (match (hub/mmhub-registers table words)
+    (None [] (serial/text! "Radeon MMHUB VM registers unavailable\n"))
+    (Some [registers]
+      (serial/text! "Radeon MMHUB VMID0 page table register ")
+      (print-address! (.base registers))
+      (serial/text! "\n")))
+  (match (hub/gfxhub-registers table words)
+    (None [] (serial/text! "Radeon GFXHUB VM registers unavailable\n"))
+    (Some [registers]
+      (serial/text! "Radeon GFXHUB VMID0 page table register ")
+      (print-address! (.base registers))
+      (serial/text! "\n"))))
+
+(defn scanout-reservation [(aperture vram/Aperture) (aperture-bar u64) (bar-size u64)
+                           (address u64) (bytes u64)] (-> (Option vram/Range))
+  (let [physical (vram/translate-cpu-range (.physical-start aperture) (.size aperture)
+                                           address bytes)
+        alias (if (= aperture-bar 0)
+                  (None)
+                  (vram/translate-cpu-range aperture-bar
+                    (if (< bar-size (.size aperture)) bar-size (.size aperture)) address bytes))]
+    (match physical
+      (None [] alias)
+      (Some [direct]
+        (match alias
+          (None [] physical)
+          (Some [indirect]
+            ; If both CPU windows cover GOP, reserve both plausible VRAM offsets.
+            (let [left (.offset direct)
+                  right (.offset indirect)
+                  start (if (< left right) left right)
+                  end (+ (if (> left right) left right) bytes)]
+              (Some (vram/Range :offset start :size (- end start))))))))))
+
+(defn preserve-scanout [(aperture vram/Aperture) (aperture-bar u64) (bar-size u64)]
+  (-> (Option vram/Range))
+  (match (display/gop-scanout)
+    (None [] (None))
+    (Some [scanout]
+      (scanout-reservation aperture aperture-bar bar-size (.address scanout) (.bytes scanout)))))
+
+(defn verify-scanout-reservation! [] (-> bool)
+  (let [aperture (vram/Aperture :gpu-start 0 :physical-start 0x80000000 :size 0x1000000)]
+    (and
+      (match (scanout-reservation aperture 0x80400000 0x1000000 0x80600000 0x100000)
+        (Some [range] (and (= (.offset range) 0x200000) (= (.size range) 0x500000)))
+        (None [] false))
+      (match (scanout-reservation aperture 0x90000000 0x1000000 0x90300000 0x100000)
+        (Some [range] (and (= (.offset range) 0x300000) (= (.size range) 0x100000)))
+        (None [] false))
+      (match (scanout-reservation aperture 0x90000000 0x1000000 0x70000000 0x100000)
+        (Some [_] false)
+        (None [] true)))))
+
+(defn report-scanout! [(aperture vram/Aperture)
+                            (bar u64) (bar-size u64)] (-> void)
+  (match (preserve-scanout aperture bar bar-size)
+    (None [] (serial/text! "Radeon GOP VRAM range unavailable\n"))
+    (Some [scanout]
+      (serial/text! "Radeon GOP VRAM offset ")
+      (print-address! (.offset scanout))
+      (serial/text! ", bytes ")
+      (print-address! (.size scanout))
+      (serial/text! "\n"))))
+
+(defn report-vram! [(registers (ptr u32)) (words u64) (table (slice u8))
+                    (size u64) (firmware-reserved (Option u64))
+                    (bar u64) (bar-size u64)]
+  (-> void)
+  (match (vram/read-aperture registers words table size)
+    (None [] (serial/text! "Radeon MMHUB framebuffer aperture unavailable\n"))
+    (Some [aperture]
+      (serial/text! "Radeon framebuffer GPU address ")
+      (print-address! (.gpu-start aperture))
+      (serial/text! ", physical address ")
+      (print-address! (.physical-start aperture))
+      (serial/text! ", bytes ")
+      (print-address! (.size aperture))
+      (serial/text! "\n")
+      (match firmware-reserved
+        (None [] (serial/text! "Radeon firmware VRAM reservation unknown\n"))
+        (Some [reserved]
+          (let [bytes (vram/protected-tail reserved)]
+            (if (> bytes (.size aperture))
+                (serial/text! "Radeon firmware reservation exceeds VRAM\n")
+                (do
+                  (serial/text! "Radeon firmware VRAM starts at GPU address ")
+                  (print-address! (- (+ (.gpu-start aperture) (.size aperture)) bytes))
+                  (serial/text! ", bytes ")
+                  (print-address! bytes)
+                  (serial/text! "\n")
+                  (report-scanout! aperture bar bar-size)))))))))
+
+(defsum Discovery
+  (Read [(table (slice u8)) (bytes u64)])
+  (Unavailable [(reason (slice u8))]))
+
+(defn discovery-ready? [(mailbox (ptr u32))] (-> bool)
+  (block :result
+    (for attempt (range 0 2000)
+      (let [value (primitive/volatile-load u32 mailbox)]
+        (when (= value 0xffffffff) (return-from :result false))
+        (when (!= (& value 0x80000000) 0) (return-from :result true))
+        (when (not (clock/ready?)) (return-from :result false)))
+      (amd-wait/service!)
+      (clock/delay-us! 1000))
+    false))
+
+(defn read-discovery! [(window u64) (size u64)] (-> Discovery)
+  (block :result
+    ; Initial RCC and PSP offsets are defined by Linux's AMDGPU discovery
+    ; path before the per-block register base table is available.
+    (when (< size 0x58188)
+      (return-from :result (Unavailable "Radeon discovery registers outside BAR")))
+    (let [registers (cast (ptr u32) window)
+          ; Linux waits for the PSP hint, then attempts to read the actual
+          ; table even if the hint never changes. Its checksum is decisive.
+          ready (discovery-ready? (index registers 0x16061))
+          vram (primitive/volatile-load u32 (index registers 0xde3))]
+      (when (or (= vram 0) (= vram 0xffffffff))
+        (return-from :result (Unavailable "Radeon local memory size unavailable")))
+      (let [storage (cast (ptr u32) (primitive/alloc-static (array u32 2560)))
+            (mut location) (- (<< (cast u64 vram) 20) 65536)
+            index-register (index registers 0)
+            data-register (index registers 1)
+            high-register (index registers 6)
+            low (primitive/volatile-load u32 index-register)
+            high (primitive/volatile-load u32 high-register)
+            (mut previous) (: 0xffffffff u32)]
+        ; Linux AMDGPU's MM_INDEX/MM_DATA read sequence. This driver has
+        ; one boot CPU and does not start GPU interrupts or queues here.
+        (for i (range 0 2560)
+          (primitive/volatile-store! index-register
+                                     (| (cast u32 location) 0x80000000))
+          (let [upper (cast u32 (>> location 31))]
+            (when (!= previous upper)
+              (primitive/volatile-store! high-register upper)
+              (set! previous upper)))
+          (store! (index storage i) (primitive/volatile-load u32 data-register))
+          (set! location (+ location 4)))
+        (primitive/volatile-store! high-register high)
+        (primitive/volatile-store! index-register low)
+        (let [table (slice::new (cast (ptr u8) storage) 10240)]
+          (match (discovery/find-ip table 0 11 0)
+            (None [] (Unavailable (if ready "Radeon graphics discovery table unavailable"
+                                             "Radeon firmware discovery did not become readable")))
+            (Some [ip]
+              (match (discovery/register-base ip 0)
+                (None [] (Unavailable "Radeon graphics register base unavailable"))
+                (Some [base]
+                  (if (and (= (.major ip) 11) (= (.minor ip) 5) (= (.revision ip) 1)
+                           (< base (/ size 4)))
+                      (Read table (<< (cast u64 vram) 20))
+                      (Unavailable "Radeon graphics discovery is not Strix Halo GFX11.5.1")))))))))))
+
+(defn discovery-status! [(window u64) (size u64) (firmware-reserved (Option u64))
+                         (bar u64) (bar-size u64)] (-> (slice u8))
+  (match (read-discovery! window size)
+    (Unavailable [reason] reason)
+    (Read [table bytes]
+      (report-vram! (cast (ptr u32) window) (/ size 4) table bytes
+                    firmware-reserved bar bar-size)
+      (report-hubs! table (/ size 4))
+      "Strix Halo GFX11.5.1 discovery verified")))

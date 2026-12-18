@@ -1,0 +1,24 @@
+(module amd-wait)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as primitive)
+(import "clock" :as clock)
+
+(export install! service!)
+
+(defstruct Service
+  [(poll (fnptr (cc/NativeCc/C) [] void)) (installed bool) (next u64)])
+
+(defn state [] (-> (ptr Service))
+  (primitive/alloc-static Service))
+
+(defn install! [(poll (fnptr (cc/NativeCc/C) [] void))] (-> void)
+  (let [service (state)]
+    (set! (.poll service) poll)
+    (set! (.next service) (clock/deadline 16))
+    (set! (.installed service) true)))
+
+(defn service! [] (-> void)
+  (let [service (state)]
+    (when (and (.installed service) (clock/expired? (.next service)))
+      (set! (.next service) (clock/deadline 16))
+      (call-ptr (.poll service)))))

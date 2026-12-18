@@ -1,0 +1,4 @@
+[package]
+name = "coil-os"
+entry = "tools/boot.coil"
+source-roots = ["tools", "src"]

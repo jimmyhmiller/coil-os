@@ -1,0 +1,65 @@
+(module linux-virgl)
+(import "clock" :as clock)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as primitive)
+(import "pci" :as pci)
+
+(export start! clear! present? sample triangle! cube! pixel OK)
+
+(extern open-device
+        :cc
+        (cc/NativeCc/C)
+        :as
+        "coil_linux_virgl_open"
+        [u32 u32 u32 u64 u16]
+        (-> u32))
+
+(extern clear-target
+        :cc
+        (cc/NativeCc/C)
+        :as
+        "coil_linux_virgl_clear"
+        [u32]
+        (-> u32))
+
+(extern sample :cc (cc/NativeCc/C) :as "coil_linux_virgl_sample" [] (-> u32))
+
+(const OK (: 0x1100 u32))
+
+(defn detected [] (-> (ptr bool))
+  (primitive/alloc-static bool))
+
+(defn present? [] (-> bool)
+  (load (detected)))
+
+(defn clear! [(color u32)] (-> u32)
+  (clear-target color))
+
+(defn start! [(dma u64)] (-> u32)
+  (let [(mut address) (zeroed pci/Address)]
+    (if (not (pci/find-device! 0x10501af4 (mut address)))
+        0
+        (do
+          (store! (detected) true)
+          (let [status
+                  (open-device (.bus address)
+                               (.slot address)
+                               (.function address)
+                               dma
+                               (clock/timer-port))]
+            (if (!= status OK)
+                status
+                (let [first (clear! 0)]
+                  (if (= first OK) (clear! 1) first))))))))
+
+(extern triangle!
+        :cc
+        (cc/NativeCc/C)
+        :as
+        "coil_linux_virgl_triangle"
+        []
+        (-> u32))
+
+(extern pixel :cc (cc/NativeCc/C) :as "coil_linux_virgl_pixel" [u32] (-> u32))
+
+(extern cube! :cc (cc/NativeCc/C) :as "coil_linux_virgl_cube" [] (-> u32))

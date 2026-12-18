@@ -1,0 +1,88 @@
+(module linux-cirrus)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as primitive)
+(import "pci" :as pci)
+
+(export initialize! back-buffer flip! fill!)
+
+(extern open-device
+        :cc
+        (cc/NativeCc/C)
+        :as
+        "coil_linux_cirrus_open"
+        [u32 u32 u32 u32]
+        (-> (ptr u32)))
+
+(extern show-page
+        :cc
+        (cc/NativeCc/C)
+        :as
+        "coil_linux_cirrus_show"
+        [u32]
+        (-> bool))
+
+(extern fill-page
+        :cc
+        (cc/NativeCc/C)
+        :as
+        "coil_linux_cirrus_fill"
+        [u32 u32 u32 u32 u32 u32]
+        (-> bool))
+
+(const PIXELS (* 960 540))
+
+(defn current-page [] (-> (ptr u32))
+  (primitive/alloc-static u32))
+
+(defn video-memory [] (-> (ptr (ptr u32)))
+  (primitive/alloc-static (ptr u32)))
+
+(defn attach! [(address pci/Address)] (-> (ptr u32))
+  (let [framebuffer (pci/read-config address 0x10)
+        registers (pci/read-config address 0x14)
+        command (& (pci/read-config address 4) 0xffff)]
+    (if (or (= (& framebuffer 0xfffffff0) 0)
+            (= (& registers 0xfffffff0) 0)
+            (!= (& framebuffer 7) 0)
+            (!= (& registers 7) 0))
+        (cast (ptr u32) 0)
+        (do
+          (pci/write-config! address 4 (& command 0xfffd))
+          (let [fb-size (pci/aperture-size! address 0x10 framebuffer)
+                regs-size (pci/aperture-size! address 0x14 registers)]
+            (pci/write-config! address 4 (| command 2))
+            (let [pixels
+                    (open-device (& framebuffer 0xfffffff0)
+                                 fb-size
+                                 (& registers 0xfffffff0)
+                                 regs-size)]
+              (when (= pixels (cast (ptr u32) 0))
+                (pci/write-config! address 4 command))
+              pixels))))))
+
+(defn initialize! [] (-> bool)
+  (let [(mut address) (zeroed pci/Address)]
+    (if (not (pci/find-device! 0x00b81013 (mut address)))
+        false
+        (let [pixels (attach! address)]
+          (if (= pixels (cast (ptr u32) 0))
+              false
+              (do (store! (video-memory) pixels) true))))))
+
+(defn back-buffer [] (-> (ptr u32))
+  (index (load (video-memory))
+         (* (cast i64 (^ (load (current-page)) 1)) PIXELS)))
+
+(defn flip! [] (-> bool)
+  (let [next (^ (load (current-page)) 1)]
+    (if (show-page next)
+        (do (store! (current-page) next) true)
+        false)))
+
+(defn fill! [(x i64) (y i64) (width i64) (height i64) (color u32)] (-> bool)
+  (fill-page (^ (load (current-page)) 1)
+             (cast u32 x)
+             (cast u32 y)
+             (cast u32 width)
+             (cast u32 height)
+             color))

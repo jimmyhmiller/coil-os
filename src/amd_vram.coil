@@ -1,0 +1,136 @@
+(module amd-vram)
+(import "coil.primitive" :as primitive)
+(import "amd-discovery" :as discovery)
+
+(export Aperture Buffer read-aperture buffer-addresses Range translate-cpu-range find-free-range find-free-range-from protected-tail verify!)
+
+(defstruct Aperture [(gpu-start u64) (physical-start u64) (size u64)])
+(defstruct Buffer [(gpu u64) (physical u64)])
+
+; Linux MMHUB v3.3 encodes the inclusive framebuffer bounds and
+; physical offset in 16 MiB units.
+(defn decode [(base u32) (top u32) (offset u32) (vram-size u64)]
+  (-> (Option Aperture))
+  (let [start (<< (cast u64 (& base 0xffffff)) 24)
+        end (<< (+ (cast u64 (& top 0xffffff)) 1) 24)
+        physical (<< (cast u64 (& offset 0xffffff)) 24)]
+    (if (or (= base 0xffffffff) (= top 0xffffffff) (= offset 0xffffffff)
+            (<= end start) (= vram-size 0) (> vram-size (- end start))
+            (> (+ physical vram-size) 0x1000000000000))
+        (None)
+        (Some (Aperture :gpu-start start :physical-start physical :size vram-size)))))
+
+(defn read-aperture [(registers (ptr u32)) (words u64)
+                     (table (slice u8)) (vram-size u64)] (-> (Option Aperture))
+  (match (discovery/find-ip table 0 34 0)
+    (None [] (None))
+    (Some [ip]
+      (if (and (= (.major ip) 3)
+               (or (and (= (.minor ip) 3) (<= (.revision ip) 2))
+                   (and (= (.minor ip) 4) (= (.revision ip) 0))))
+          (match (discovery/register-base ip 1)
+            (None [] (None))
+            (Some [base]
+              (if (and (> words 0x9ed) (< base (- words 0x9ed)))
+                  (decode (primitive/volatile-load u32 (index registers (cast i64 (+ base 0x9ec))))
+                          (primitive/volatile-load u32 (index registers (cast i64 (+ base 0x9ed))))
+                          (primitive/volatile-load u32 (index registers (cast i64 (+ base 0x9d7))))
+                          vram-size)
+                  (None))))
+          (None)))))
+
+; The caller must own this range of VRAM. Translation itself never
+; allocates memory or grants permission to use firmware-reserved VRAM.
+(defn buffer-addresses [(aperture Aperture) (offset u64) (size u64)]
+  (-> (Option Buffer))
+  (if (or (= size 0) (>= offset (.size aperture)) (> size (- (.size aperture) offset)))
+      (None)
+      (Some (Buffer :gpu (+ (.gpu-start aperture) offset)
+                    :physical (+ (.physical-start aperture) offset)))))
+
+(defstruct Range [(offset u64) (size u64)])
+
+(defn protected-tail [(firmware-bytes u64)] (-> u64)
+  ; The IP discovery table lives in the final 64 KiB even when ATOM
+  ; declares a smaller firmware reservation.
+  (if (< firmware-bytes 65536) 65536 firmware-bytes))
+
+; Translate the GOP CPU aperture or PCI BAR0 alias into a VRAM offset.
+; The caller supplies the bounds of the particular CPU-visible aperture.
+(defn translate-cpu-range [(aperture-start u64) (aperture-size u64)
+                           (address u64) (bytes u64)] (-> (Option Range))
+  (if (or (< address aperture-start) (= bytes 0))
+      (None)
+      (let [offset (- address aperture-start)]
+        (if (or (>= offset aperture-size) (> bytes (- aperture-size offset)))
+            (None)
+            (Some (Range :offset offset :size bytes))))))
+
+(defn find-free-range-from [(aperture-size u64) (reserved (slice Range))
+                            (bytes u64) (alignment u64) (start u64)] (-> (Option Range))
+  (block :result
+    (when (or (= bytes 0) (> bytes aperture-size)
+              (= alignment 0) (> start (- 0xffffffffffffffff (- alignment 1))) (!= (& alignment (- alignment 1)) 0))
+      (return-from :result (None)))
+    (for region reserved
+      (when (or (> (.offset region) aperture-size)
+                (> (.size region) (- aperture-size (.offset region))))
+        (return-from :result (None))))
+    (let [last (- aperture-size bytes)
+          mask (- alignment 1)
+          (mut candidate) (& (+ start mask) (^ mask 0xffffffffffffffff))]
+      (while (<= candidate last)
+        (let [end (+ candidate bytes)
+              (mut after) candidate]
+          (for region reserved
+            (let [start (.offset region) size (.size region) top (+ start size)]
+              (when (and (> size 0) (< start end) (> top after))
+                (set! after top))))
+          (when (= after candidate)
+            (return-from :result (Some (Range :offset candidate :size bytes))))
+          (when (> after (- 0xffffffffffffffff mask)) (break))
+          (set! candidate (& (+ after mask) (^ mask 0xffffffffffffffff))))))
+    (None)))
+
+(defn find-free-range [(aperture-size u64) (reserved (slice Range))
+                       (bytes u64) (alignment u64)] (-> (Option Range))
+  (find-free-range-from aperture-size reserved bytes alignment 0))
+
+(defn verify-reservations! [] (-> bool)
+  (let [reserved
+          (: [(Range :offset 0xf00000 :size 0x100000)
+              (Range :offset 0 :size 0x380000)
+              (Range :offset 0x400000 :size 0x200000)]
+             (slice Range))]
+    (and (= (protected-tail 0) 65536)
+         (= (protected-tail 32768) 65536)
+         (= (protected-tail 0x100000) 0x100000)
+         (match (translate-cpu-range 0x800000000 0x1000000 0x800400000 0x200000)
+           (None [] false)
+           (Some [range] (and (= (.offset range) 0x400000) (= (.size range) 0x200000))))
+         (match (find-free-range 0x1000000 reserved 0x200000 0x100000)
+           (None [] false)
+           (Some [range] (= (.offset range) 0x600000)))
+         (match (find-free-range 0x1000000 reserved 0xa00000 0x100000)
+           (None [] true)
+           (Some [_] false)))))
+
+(defn verify! [] (-> bool)
+  (match (decode 0x123 0x1ff 0x820 0x40000000)
+    (None [] false)
+    (Some [aperture]
+      (and (verify-reservations!)
+           (= (.gpu-start aperture) 0x123000000)
+           (= (.physical-start aperture) 0x820000000)
+           (= (.size aperture) 0x40000000)
+           (match (buffer-addresses aperture 0x3ffff000 4096)
+             (None [] false)
+             (Some [region]
+               (and (= (.gpu region) 0x162fff000)
+                    (= (.physical region) 0x85ffff000))))
+           (match (buffer-addresses aperture 0x3ffff000 4097)
+             (None [] true)
+             (Some [_] false))
+           (match (decode 0x200 0x100 0x820 0x40000000)
+             (None [] true)
+             (Some [_] false))))))

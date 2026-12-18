@@ -1,0 +1,427 @@
+(module amd-native-gfx)
+(import "coil.primitive" :as primitive)
+(import "clock" :as clock)
+(import "amd-wait" :as amd-wait)
+(import "amd-cp-gfx" :as cp)
+(import "amd-cube" :as cube)
+(import "amd-gart" :as gart)
+(import "amd-mes" :as mes)
+(import "amd-pm4" :as pm4)
+(import "amd-psp-device" :as psp-device)
+(import "amd-smu" :as smu)
+(import "amd-vm-hub" :as hub)
+(import "amd-vram" :as vram)
+(import "bluetooth-debug" :as debug)
+(import "linux-gfx11" :as gfx)
+(import "physical-memory" :as memory)
+(import "dma-cache" :as cache)
+
+(export test-ring! verified-cube firmware-diagnostic! wait-firmware! wake! enable-imu! verify-frame-copy! verify-fault-message!
+        redraw! frame-due? retains-window?)
+
+(const GFX-RING-BYTES (: 32768 u64))
+; Keep CPU producer writes off the GPU's consumer and completion cache lines.
+(const PRODUCER-OFFSET (: 256 u64))
+(const FENCE-OFFSET (: 512 u64))
+; Linux AMDGPU_MAX_USEC_TIMEOUT for command processor and VM register waits.
+(const GPU-TIMEOUT-US (: 100000 u32))
+
+(defstruct CubeQueue [(available bool) (phase u32) (next-frame u64) (completed-turn bool) (registers cp/Registers) (packets pm4/Ring)
+                      (memory-hub hub/Registers) (graphics-hub hub/Registers)
+                      (program-cpu u64) (program-gpu u64) (frame-cpu u64) (frame-gpu u64)
+                      (fence-cpu u64) (fence-gpu u64)])
+
+(defn cube-queue [] (-> (ptr CubeQueue))
+  (primitive/alloc-static CubeQueue))
+
+(defn retains-window? [(address u64)] (-> bool)
+  (= address (cast u64 (.window (.registers (cube-queue))))))
+
+(defn cube-address [] (-> (ptr u64))
+  (primitive/alloc-static u64))
+
+(defn verified-cube [] (-> u64)
+  (load (cube-address)))
+
+(defn copy-frame! [(front (ptr u32)) (source (ptr u32))] (-> void)
+  (for i (range 0 (* cube/WIDTH cube/HEIGHT))
+    (store! (index front i) (primitive/volatile-load u32 (index source i)))))
+
+(defn publish-cube! [(address u64)] (-> void)
+  (let [front (cast (ptr u32) (primitive/alloc-static (array u32 12288)))]
+    (copy-frame! front (cast (ptr u32) address))
+    (store! (cube-address) (cast u64 front))))
+
+(defn render-error [(result cube/RenderResult)] (-> (slice u8))
+  (match result
+    (cube/RenderResult/Verified [] "")
+    (cube/RenderResult/InvalidShader [] "Radeon cube shader or dispatch parameters invalid")
+    (cube/RenderResult/RingRejected [] "Radeon ring rejected the cube dispatch")
+    (cube/RenderResult/FenceTimeout [] "Radeon cube completion fence timed out")
+    (cube/RenderResult/PixelMismatch [] "Radeon cube finished but pixel readback differed")))
+
+(defn drain! [(packets (ptr pm4/Ring))] (-> bool)
+  (block :result
+    (let [end (clock/deadline-us GPU-TIMEOUT-US)]
+      (while true
+        (cache/synchronize! (cast u64 (.consumer packets)) 4)
+        (let [position (primitive/volatile-load u32 (.consumer packets))]
+          (when (and (!= position 0xffffffff) (= position (cast u32 (.producer packets))))
+            (return-from :result true)))
+        (when (clock/expired? end) (break))
+        (amd-wait/service!)
+        (clock/delay-us! 1)))
+    false))
+
+(defn frame-due? [] (-> bool)
+  (let [queue (cube-queue)]
+    (and (.available queue) (clock/expired? (.next-frame queue)))))
+
+(defn redraw! [] (-> (slice u8))
+  (let [queue (cube-queue)
+        registers (.registers queue)]
+    (if (not (.available queue))
+        "Radeon redraw is unavailable"
+        (let [phase (% (+ (.phase queue) 1) cube/FRAMES-PER-TURN)
+              packets (field queue packets)
+              mm-before (hub/fault-sample! (.window registers) (.words registers) (.memory-hub queue))
+              gfx-before (hub/fault-sample! (.window registers) (.words registers) (.graphics-hub queue))
+              render-status
+                (render-error (cube/render! packets (.program-cpu queue) (.program-gpu queue)
+                                            (.frame-cpu queue) (.frame-gpu queue)
+                                            (.fence-cpu queue) (.fence-gpu queue) (cube/yaw phase)))
+              fault (new-fault-message (.window registers) (.words registers)
+                                       (.memory-hub queue) (.graphics-hub queue) mm-before gfx-before)
+              status (cond (!= fault "") fault
+                           (!= render-status "") render-status
+                           :else "")]
+          (if (= status "")
+              (do
+                (publish-cube! (.frame-cpu queue))
+                (set! (.phase queue) phase)
+                (set! (.next-frame queue) (clock/deadline 40))
+                (when (and (= phase 0) (not (.completed-turn queue)))
+                  (set! (.completed-turn queue) true)
+                  (debug/note! "Radeon cube completed a full turn")))
+              (set! (.available queue) false))
+          status))))
+
+(defn verify-frame-copy! [] (-> bool)
+  (let [from (cast (ptr u32) (primitive/alloc-static (array u32 12288)))
+        to (cast (ptr u32) (primitive/alloc-static (array u32 12288)))
+        count (* cube/WIDTH cube/HEIGHT)]
+    (for i (range 0 count)
+      (store! (index from i) (cast u32 (+ i 0x550000))))
+    (copy-frame! to from)
+    (clear-memory! (cast u64 from) cube/OUTPUT-BYTES)
+    (block :result
+      (for i (range 0 count)
+        (when (!= (load (index to i)) (cast u32 (+ i 0x550000)))
+          (return-from :result false)))
+      true)))
+
+(defn clear-state! [(registers cp/Registers) (out (ptr u32))] (-> u32)
+  (let [offset (+ (.grbm registers) 0xd7)]
+    (if (or (>= offset (.words registers)) (>= offset 0x100000000))
+        0
+        (let [value (primitive/volatile-load u32 (index (.window registers) (cast i64 offset)))]
+          (if (= value 0xffffffff) 0 (gfx/clear-state! out 1024 (cast u32 offset) value))))))
+
+(defn clear-memory! [(address u64) (count u64)] (-> void)
+  (let [words (cast (ptr u64) address)]
+    (for i (range 0 (cast i64 (/ count 8)))
+      (primitive/volatile-store! (index words i) (: 0 u64)))))
+
+(defn flush-hub! [(mmio (ptr u32)) (words u64) (registers hub/Registers)
+                   (hdp hub/HdpRegisters) (memory-hub bool)] (-> (slice u8))
+  (if (not (hub/flush-hdp! mmio hdp))
+      "Radeon HDP coherency flush readback failed"
+      (do
+        (debug/note! (if memory-hub "HDP flushed before MMHUB VMID0" "HDP flushed before GFXHUB VMID0"))
+        (match (hub/flush-vmid0! mmio words registers GPU-TIMEOUT-US)
+          (hub/FlushResult/Flushed [] "")
+          (hub/FlushResult/InvalidEngine [] "Radeon VM invalidation engine unavailable")
+          (hub/FlushResult/SemaphoreTimeout [] "Radeon MMHUB engine 17 semaphore timed out")
+          (hub/FlushResult/AckTimeout [request ack]
+            (let [(mut buffer) (zeroed (array u8 64))
+                  out (cast (ptr u8) (mut buffer))
+                  req-end (format-fault! out 0 "Engine 17 REQ " request)
+                  ack-end (format-fault! out req-end " ACK " ack)
+                  end (format-fault! out ack-end " FAULT " (hub/fault-status mmio words registers))]
+              (debug/note! (slice::new out end))
+              (if memory-hub "Radeon MMHUB VMID0 invalidation failed" "Radeon GFXHUB VMID0 invalidation failed")))))))
+
+(defn log-cp-start-failure! [(registers cp/Registers)] (-> void)
+  (let [(mut buffer) (zeroed (array u8 48))
+        out (cast (ptr u8) (mut buffer))
+        status (cp/firmware-status-registers registers)
+        cp-end (format-fault! out 0 "CP_STAT " (.cp-status status))
+        end (format-fault! out cp-end " CP_ME_CNTL " (cp/graphics-control registers))]
+    (debug/note! (slice::new out end))))
+
+(defn activate-hub! [(mmio (ptr u32)) (words u64) (registers hub/Registers) (hdp hub/HdpRegisters)
+                      (aperture vram/Aperture) (placement gart/Placement)
+                      (table u64) (scratch u64) (dummy u64) (memory-hub bool)] (-> (slice u8))
+  (let [fb-start (.gpu-start aperture)
+        fb-end (- (+ fb-start (.size aperture)) 1)
+        start (.start placement)
+        end (.end placement)]
+    (cond (not (hub/program-aperture! mmio words registers table start end))
+            (if memory-hub "Radeon MMHUB VM aperture rejected" "Radeon GFXHUB VM aperture rejected")
+          (not (hub/prepare-system! mmio words registers fb-start fb-end scratch dummy))
+            (if memory-hub "Radeon MMHUB system aperture rejected" "Radeon GFXHUB system aperture rejected")
+          (not (hub/prepare-invalidation! mmio words registers))
+            (if memory-hub "Radeon MMHUB invalidation ranges rejected" "Radeon GFXHUB invalidation ranges rejected")
+          (not (hub/enable-domain! mmio words registers))
+            (if memory-hub "Radeon MMHUB VMID0 enable rejected" "Radeon GFXHUB VMID0 enable rejected")
+          (and memory-hub (not (hub/prepare-mmhub-walker! mmio words registers table start end)))
+            "Radeon MMHUB standalone walker rejected"
+          :else (flush-hub! mmio words registers hdp memory-hub))))
+
+(defn format-fault! [(out (ptr u8)) (at i64) (label (slice u8)) (status u32)] (-> i64)
+  (let [digits "0123456789ABCDEF"
+        number (+ at (len label))]
+    (for i (range 0 (len label))
+      (store! (index out (+ at i)) (get label i)))
+    (for i (range 0 8)
+      (let [digit (& (>> status (cast u32 (* (- 7 i) 4))) 15)]
+        (store! (index out (+ number i)) (get digits (cast i64 digit)))))
+    (+ number 8)))
+
+(defn fault-message! [(out (ptr u8)) (mm-fault bool) (mm-status u32)
+                      (gfx-fault bool) (gfx-status u32)]
+  (-> (slice u8))
+  (let [end (if mm-fault (format-fault! out 0 "MMHUB VM FAULT " mm-status) 0)
+        next (if (and mm-fault gfx-fault)
+                 (do (store! (index out end) (: 32 u8)) (+ end 1))
+                 end)
+        count (if gfx-fault (format-fault! out next "GFXHUB VM FAULT " gfx-status) next)]
+    (slice::new out count)))
+
+(defn verify-fault-message! [] (-> bool)
+  (let [(mut buffer) (zeroed (array u8 64))
+        out (cast (ptr u8) (mut buffer))]
+    (and (= (fault-message! out true 0x1234abcd true 0x5678ef01)
+            "MMHUB VM FAULT 1234ABCD GFXHUB VM FAULT 5678EF01")
+         (= (fault-message! out false 0 true 0x1234) "GFXHUB VM FAULT 00001234"))))
+
+(defn new-fault-message [(mmio (ptr u32)) (words u64)
+                         (memory-hub hub/Registers) (graphics-hub hub/Registers)
+                         (mm-before u32) (gfx-before u32)] (-> (slice u8))
+  (let [mm-after (hub/fault-status mmio words memory-hub)
+        gfx-after (hub/fault-status mmio words graphics-hub)
+        mm-fault (hub/fault-changed? mm-before mm-after)
+        gfx-fault (hub/fault-changed? gfx-before gfx-after)]
+    (if (or mm-fault gfx-fault)
+        (fault-message! (cast (ptr u8) (primitive/alloc-static (array u8 64)))
+                        mm-fault mm-after gfx-fault gfx-after)
+        "")))
+
+(defn initialize-and-test! [(mmio (ptr u32)) (words u64) (registers cp/Registers)
+                             (memory-hub hub/Registers) (graphics-hub hub/Registers)
+                             (hdp hub/HdpRegisters) (table (slice u8)) (doorbells u64)
+                             (aperture vram/Aperture) (placement gart/Placement)
+                             (memory psp-device/Scratch) (bytes u64) (scratch-reg u32)
+                             (render bool)]
+  (-> (slice u8))
+  (block :result
+    (let [dummy (memory/allocate! 1 4096 0x100000000)]
+      (when (= dummy 0) (return-from :result "Native Radeon dummy page unavailable"))
+      (when (not (cp/set-enabled! registers false GPU-TIMEOUT-US))
+        (memory/release! dummy)
+        (return-from :result "Native Radeon command processor did not halt"))
+      (let [table-bytes (.table-bytes placement)
+            offset GFX-RING-BYTES
+            cpu (memory/allocate! (/ bytes 4096) 4096 0x100000000000)
+            physical (.physical memory)
+            table-cpu (.cpu memory)
+            gpu (.start placement)
+            backing (+ cpu offset)]
+        (when (= cpu 0)
+          (memory/release! dummy)
+          (return-from :result "Radeon GART queue memory allocation failed"))
+        (clear-memory! table-cpu (+ table-bytes 4096))
+        (when (not (gart/map-system-run! (cast (ptr u64) table-cpu) (/ table-bytes 8) cpu (/ bytes 4096)))
+          (memory/release! cpu)
+          (memory/release! dummy)
+          (return-from :result "Radeon GART queue mapping failed"))
+        ; GPU page tables and system queue backing survive every exit after
+        ; publication. The firmware may still hold DMA references.
+        (psp-device/retain-scratch!)
+        (clear-memory! dummy 4096)
+        (clear-memory! cpu bytes)
+        (cache/synchronize! dummy 4096)
+        (cache/synchronize! cpu bytes)
+        (cache/synchronize! table-cpu (+ table-bytes 4096))
+        (let [scratch-page (+ physical table-bytes)
+              mm-status (activate-hub! mmio words memory-hub hdp aperture placement physical scratch-page dummy true)]
+          (when (!= mm-status "") (return-from :result mm-status))
+          (let [gfx-status (activate-hub! mmio words graphics-hub hdp aperture placement physical scratch-page dummy false)]
+            (when (!= gfx-status "") (return-from :result gfx-status))))
+        (when (not (cp/prepare-shader-memory! registers))
+          (return-from :result "Native Radeon shader memory setup failed"))
+        (let [workspace (- bytes mes/WORK-BYTES 4096)
+              clear-offset (+ workspace mes/WORK-BYTES)
+              clear-packets (cast (ptr u32) (+ cpu clear-offset))
+              clear-count (clear-state! registers clear-packets)
+              _ (do (cache/synchronize! (cast u64 clear-packets) 4096) true)
+              _ (when (or (= clear-count 0)
+                          (not (cp/publish-clear-state! registers (+ gpu clear-offset) clear-count)))
+                  (return-from :result "Radeon RLC clear-state buffer unavailable"))
+              mm-before (hub/fault-sample! mmio words memory-hub)
+              gfx-before (hub/fault-sample! mmio words graphics-hub)
+              startup (mes/start! registers hdp table (+ cpu workspace) (+ gpu workspace) doorbells
+                                    (mes/GraphicsQueue :ring gpu :bytes GFX-RING-BYTES
+                                                       :consumer (+ gpu offset)
+                                                       :producer (+ gpu offset PRODUCER-OFFSET)))
+              _ (when (!= startup "")
+                  (log-cp-start-failure! registers)
+                  (let [fault (new-fault-message mmio words memory-hub graphics-hub mm-before gfx-before)]
+                    (when (!= fault "") (debug/note! fault)))
+                  (return-from :result startup))
+              _ (do (cp/initialize-contexts! registers) true)
+              (mut state)
+                (gfx/NativeRing
+                  :mmio mmio :first-register 0 :register-words (cast u32 words)
+                  :packets (pm4/Ring :words (cast (ptr u32) cpu)
+                                     :capacity (cast u32 (/ GFX-RING-BYTES 4))
+                                     :consumer (cast (ptr u32) backing) :retired (None)
+                                     :producer-writeback (cast (ptr u64) (+ backing PRODUCER-OFFSET))
+                                     :write-pointer (pm4/WritePointer/Doorbell (mes/doorbell-pointer doorbells))
+                                     :producer 0))
+              packets (cast (ptr pm4/Ring) (field (mut state) packets))
+              (mut compute-packets) (mes/compute-ring (+ cpu workspace) doorbells)
+              (mut frame-ready) false
+              (mut test-passed) false
+              frame (+ offset 8192 4096)
+              status
+                (cond (not (pm4/submit! packets (slice::new clear-packets (cast i64 clear-count))))
+                        "Native Radeon command processor clear state submission failed"
+                      (!= (gfx/native-ring-test! (mut state) 0 scratch-reg GPU-TIMEOUT-US) 0)
+                        "Native Radeon GFX11 hardware ring test failed"
+                      (not render)
+                        (do (set! test-passed true) "Native Radeon completed the Linux GFX11 hardware ring test")
+                      (not (mes/start-compute! registers hdp (+ cpu workspace) (+ gpu workspace) doorbells))
+                        "Radeon MES compute queue mapping did not complete"
+                      :else
+                        (let [_ (do (debug/note! "Radeon MES mapped compute pipe 0 queue 0") true)
+                              program (+ offset 8192)
+                              probe-error (cube/probe! (mut compute-packets) (+ cpu program) (+ gpu program)
+                                                      (+ cpu frame) (+ gpu frame)
+                                                      (+ backing FENCE-OFFSET) (+ gpu offset FENCE-OFFSET))
+                              error (if (= probe-error "")
+                                        (do
+                                          (debug/note! "Radeon fence-only and one-pixel checks passed")
+                                          (render-error (cube/render! (mut compute-packets) (+ cpu program) (+ gpu program)
+                                                                    (+ cpu frame) (+ gpu frame)
+                                                                    (+ backing FENCE-OFFSET) (+ gpu offset FENCE-OFFSET) (cube/yaw 0))))
+                                        probe-error)]
+                          (if (= error "")
+                              (do
+                                (set! frame-ready true)
+                                (set! test-passed true)
+                                "Native Radeon rendered and verified all cube pixels")
+                              error)))]
+          (when (not test-passed) (log-cp-start-failure! registers))
+          (let [fault (new-fault-message mmio words memory-hub graphics-hub mm-before gfx-before)]
+            (when (!= fault "") (return-from :result fault)))
+          (when (and test-passed (not (drain! packets)))
+            (return-from :result "Native Radeon queue did not drain; VRAM retained"))
+          (when frame-ready
+            (publish-cube! (+ cpu frame))
+            (store! (cube-queue)
+              (CubeQueue :available true :phase 0 :next-frame (clock/deadline 40) :completed-turn false :registers registers :packets compute-packets
+                         :memory-hub memory-hub :graphics-hub graphics-hub
+                         :program-cpu (+ cpu offset 8192) :program-gpu (+ gpu offset 8192)
+                         :frame-cpu (+ cpu frame) :frame-gpu (+ gpu frame)
+                         :fence-cpu (+ backing FENCE-OFFSET) :fence-gpu (+ gpu offset FENCE-OFFSET))))
+          status)))))
+
+(defn wake! [(window u64) (bytes u64)] (-> (slice u8))
+  (match (gfx/read-discovery! window bytes)
+    (gfx/Discovery/Unavailable [reason] reason)
+    (gfx/Discovery/Read [table _]
+      (smu/hold-graphics-awake! (cast (ptr u32) window) (/ bytes 4) table))))
+
+(defn enable-imu! [(window u64) (bytes u64)] (-> (slice u8))
+  (match (gfx/read-discovery! window bytes)
+    (gfx/Discovery/Unavailable [reason] reason)
+    (gfx/Discovery/Read [table _]
+      (smu/enable-graphics-imu! (cast (ptr u32) window) (/ bytes 4) table))))
+
+(defn firmware-diagnostic! [(window u64) (bytes u64)] (-> (slice u8))
+  (match (gfx/read-discovery! window bytes)
+    (gfx/Discovery/Unavailable [reason] reason)
+    (gfx/Discovery/Read [table _]
+      (match (cp/registers (cast (ptr u32) window) (/ bytes 4) table)
+        (None [] "Radeon firmware status registers unavailable")
+        (Some [registers]
+          (let [status (cp/firmware-status-registers registers)
+                out (cast (ptr u8) (primitive/alloc-static (array u8 64)))
+                rlc (format-fault! out 0 "RLC " (.rlc status))
+                cp-end (format-fault! out rlc " CP " (.cp-status status))
+                ctrl (format-fault! out cp-end " CNTL " (.rlc-control status))
+                count (format-fault! out ctrl " PRE " (psp-device/pre-stop-rlc))]
+            (slice::new out count)))))))
+
+(defn wait-firmware! [(window u64) (bytes u64) (milliseconds u64)] (-> cp/FirmwareState)
+  (block :result
+    (match (gfx/read-discovery! window bytes)
+      (gfx/Discovery/Unavailable [_] (cp/FirmwareState/Unreadable))
+      (gfx/Discovery/Read [table _]
+        (match (cp/registers (cast (ptr u32) window) (/ bytes 4) table)
+          (None [] (cp/FirmwareState/Unreadable))
+          (Some [registers] (cp/wait-ready! registers milliseconds)))))))
+
+(defn test-ring! [(window u64) (length u64) (reserved (Option u64))
+                  (bar u64) (bar-size u64) (doorbells u64) (render bool)] (-> (slice u8))
+  (block :result
+    (when (= doorbells 0) (return-from :result "Native Radeon doorbell aperture unavailable"))
+    (when (not (psp-device/scratch-available?))
+      (return-from :result "Native Radeon VRAM already assigned to a GPU queue"))
+    (match (gfx/read-discovery! window length)
+      (gfx/Discovery/Unavailable [reason] reason)
+      (gfx/Discovery/Read [table vram-bytes]
+        (let [mmio (cast (ptr u32) window)
+              words (/ length 4)
+              cp (match (cp/registers mmio words table)
+                   (None [] (return-from :result "Native Radeon CP registers unavailable"))
+                   (Some [r] r))
+              scratch (cp/scratch-register cp)
+              _ (when (or (= scratch 0) (not (cp/firmware-ready? cp)))
+                  (return-from :result "Native Radeon graphics firmware is not ready"))
+              _ (when (and render (or (!= (+ (.cp cp) 0x1bac) 0x2e0c)
+                                     (= (cube/shader-size) 0) (> (cube/shader-size) 4096)))
+                  (return-from :result "Native Radeon compute register layout or shader unavailable"))
+              mmhub (match (hub/mmhub-registers table words)
+                      (None [] (return-from :result "Native Radeon MMHUB is unsupported"))
+                      (Some [r] r))
+              gfxhub (match (hub/gfxhub-registers table words)
+                       (None [] (return-from :result "Native Radeon GFXHUB is unsupported"))
+                       (Some [r] r))
+              hdp (match (hub/hdp-registers table words)
+                    (None [] (return-from :result "Native Radeon HDP flush registers unavailable"))
+                    (Some [r] r))
+              _ (when (not (and (hub/idle-for-takeover? mmio words mmhub)
+                                (hub/idle-for-takeover? mmio words gfxhub)))
+                  (return-from :result "Radeon firmware still owns an active VM context"))
+              aperture (match (vram/read-aperture mmio words table vram-bytes)
+                         (None [] (return-from :result "Native Radeon VRAM aperture unavailable"))
+                         (Some [r] r))
+              scanout (match (gfx/preserve-scanout aperture bar bar-size)
+                        (None [] (return-from :result "Native Radeon needs a known GOP reservation"))
+                        (Some [r] r))
+              reserved-size (match reserved
+                              (None [] (return-from :result "Native Radeon firmware reservation unknown"))
+                              (Some [n] n))
+              placement (match (gart/high-aperture (.gpu-start aperture) (.size aperture) 0x20000000)
+                          (None [] (return-from :result "Native Radeon GART address space unavailable"))
+                          (Some [r] r))
+              bytes (+ GFX-RING-BYTES 8192 mes/WORK-BYTES 4096
+                        (if render (+ 4096 cube/OUTPUT-BYTES) 0))
+              memory (match (psp-device/memory-window aperture scanout reserved-size (+ (.table-bytes placement) 4096))
+                       (None [] (return-from :result "Native Radeon writable VRAM unavailable"))
+                       (Some [r] r))]
+          (let [status (initialize-and-test! mmio words cp mmhub gfxhub hdp table doorbells aperture placement memory bytes scratch render)]
+            (psp-device/release-window! memory)
+            status))))))

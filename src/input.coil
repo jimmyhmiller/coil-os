@@ -1,0 +1,105 @@
+(module input)
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+
+(export Event enqueue! dequeue! release-pointer! verify-release! NO-PASSKEY SEARCH-KEYBOARD SEARCH-MOUSE pairing-display! show-passkey! pairing-input! service-pairing-input!)
+
+; Keyboard events carry HID Keyboard/Keypad usages (usage page 0x07).
+; Pointer deltas are in screen coordinates, with positive Y down.
+(defsum Event
+  (Key [(usage u8) (modifiers u8)])
+  (Pointer [(x i64) (y i64) (buttons u8)]))
+
+(defstruct Queue [(head i64) (count i64) (entries (array Event 32))])
+
+(defn queue [] (-> (ptr Queue))
+  (primitive/alloc-static Queue))
+
+(defn entry [(state (ptr Queue)) (offset i64)] (-> (ptr Event))
+  (index (cast (ptr Event) (field state entries))
+         (% (+ (.head state) offset) 32)))
+
+(defn push! [(state (ptr Queue)) (event Event) (limit i64)] (-> bool)
+  (if (>= (.count state) limit)
+      false
+      (do
+        (store! (entry state (.count state)) event)
+        (set! (.count state) (+ (.count state) 1))
+        true)))
+
+(defn enqueue! [(event Event)] (-> bool)
+  (push! (queue) event 31))
+
+; Keep one slot available for a disconnect, even under heavy pointer input.
+(defn release-pointer! [] (-> void)
+  (push! (queue) (Pointer 0 0 0) 32)
+  (do))
+
+(defn pop! [(state (ptr Queue))] (-> (Option Event))
+  (if (= (.count state) 0)
+      (None)
+      (let [event (load (entry state 0))]
+        (set! (.head state) (% (+ (.head state) 1) 32))
+        (set! (.count state) (- (.count state) 1))
+        (Some event))))
+
+(defn dequeue! [] (-> (Option Event))
+  (pop! (queue)))
+
+(defn verify-release! [] (-> bool)
+  (block :result
+    (let [(mut fixture) (zeroed Queue)
+          state (cast (ptr Queue) (mut fixture))]
+      (set! (.head state) 29)
+      (for i (range 0 31)
+        (when (not (push! state (Pointer i 0 1) 31))
+          (return-from :result false)))
+      (when (or (push! state (Key 4 0) 31) (not (push! state (Pointer 0 0 0) 32)))
+        (return-from :result false))
+      (for i (range 0 31)
+        (match (pop! state)
+          (Some [event]
+            (match event
+              (Pointer [x y buttons]
+                (when (or (!= x i) (!= y 0) (!= buttons 1))
+                  (return-from :result false)))
+              (_ (return-from :result false))))
+          (None [] (return-from :result false))))
+      (match (pop! state)
+        (Some [event]
+          (match event
+            (Pointer [x y buttons] (and (= x 0) (= y 0) (= buttons 0) (= (.count state) 0)))
+            (_ false)))
+        (None [] false)))))
+
+(const NO-PASSKEY (: 1000000 u32))
+(const SEARCH-KEYBOARD (: 1000001 u32))
+(const SEARCH-MOUSE (: 1000002 u32))
+
+(defstruct PairingDisplay [(active bool) (show (fnptr (cc/NativeCc/C) [u32] void))])
+
+(defn pairing-display [] (-> (ptr PairingDisplay))
+  (primitive/alloc-static PairingDisplay))
+
+(defn pairing-display! [(show (fnptr (cc/NativeCc/C) [u32] void))] (-> void)
+  (let [display (pairing-display)]
+    (set! (.show display) show)
+    (set! (.active display) true)))
+
+(defn show-passkey! [(passkey u32)] (-> void)
+  (let [display (pairing-display)]
+    (when (.active display) (call-ptr (.show display) passkey))))
+
+(defstruct PairingInput [(registered bool) (service (fnptr (cc/NativeCc/C) [] void))])
+
+(defn pairing-input [] (-> (ptr PairingInput))
+  (primitive/alloc-static PairingInput))
+
+(defn pairing-input! [(service (fnptr (cc/NativeCc/C) [] void))] (-> void)
+  (let [target (pairing-input)]
+    (set! (.service target) service)
+    (set! (.registered target) true)))
+
+(defn service-pairing-input! [] (-> void)
+  (let [target (pairing-input)]
+    (when (.registered target) (call-ptr (.service target)))))
