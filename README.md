@@ -166,8 +166,8 @@ fixture. The standalone Radeon path requests an SMU graphics wake, checks
 the GFX firmware, and uses the Linux-derived PSP queue to stage it if needed.
 `radeon-ring` runs the device ring test and `radeon-cube` adds an actual
 GFX1151 dispatch. The desktop displays the resulting cube only after all
-12,288 pixels in the requested view match a Coil CPU reference. Press F3 or
-click the cube to submit a fresh draw and switch views once it verifies.
+12,288 pixels in the requested view match a Coil CPU reference. The cube then
+rotates; press F3 or click it to pause and resume.
 That shader and the queue fixtures
 have passed local tests. Native Radeon PCI execution still requires a
 Framework boot. See the [AMDGPU adapter notes](drivers/linux/amdgpu/README.md) for
