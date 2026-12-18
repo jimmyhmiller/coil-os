@@ -45,9 +45,10 @@ button to change the palette. Arrow keys move the window and Escape resets
 its position. The `gpu` command in the serial terminal also changes the
 palette. The note currently lives in memory for the session.
 
-The desktop uses PS/2 input when available. With PS/2 disabled, it can
-use a USB boot keyboard and mouse connected directly to the first xHCI
-controller's root ports. The QEMU Bochs and Cirrus drivers run the desktop at
+The desktop uses PS/2 input when available. Without it, the desktop uses USB
+boot keyboards and mice on the first xHCI controller that has one, either on
+its root ports or behind USB 2 hubs. Devices on that controller can be
+unplugged and plugged back in while the desktop runs. The QEMU Bochs and Cirrus drivers run the desktop at
 960×540. On a UEFI framebuffer it fills the mode the firmware chose. Press F1
 to switch between the desktop and the diagnostics log. Cirrus exercises
 device-side 2D commands in QEMU, without using the Mac's physical GPU. See
@@ -112,6 +113,12 @@ The serial terminal's `xhci` command checks controller ownership, reset,
 ring wrapping, and USB enumeration. To exercise it in QEMU, add
 `-device qemu-xhci,id=usb -device usb-kbd,bus=usb.0` to the command above.
 `xhci-key` verifies a USB boot keyboard report for the A key.
+
+The `usb` command lists the hubs and input devices the desktop is using. To
+exercise hubs, start QEMU with `-machine q35,i8042=off -device qemu-xhci,id=usb
+-device usb-hub,bus=usb.0,port=1 -device usb-kbd,bus=usb.0,port=1.1`. QEMU's hub
+is full speed, so it does not cover the transaction translator that a slower
+device needs behind a high-speed hub.
 
 `coil run -- boot PATH` embeds a validated, decompressed MediaTek MT7925
 firmware image in the EFI binary. `bt-firmware` checks it from Coil.

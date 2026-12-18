@@ -7,6 +7,7 @@
 (import "display" :as display)
 (import "input" :as input)
 (import "ps2" :as ps2)
+(import "usb-input" :as wired)
 (import "xhci" :as xhci)
 (import "linux-virgl" :as virgl)
 
@@ -247,8 +248,8 @@
     (rectangle! pixels (+ x 466) (+ y 17) 12 10 accent)
     (rectangle! pixels (+ x 18) (+ y 70) 464 52 0x00ffffff)
     (label! pixels (+ x 30) (+ y 89) words ink)
-    (let [keys (or (.input-ready desktop) (xhci/keyboard-active?) (!= (& (xhci/bluetooth-input-kind) 1) 0))
-          mouse (or (.input-ready desktop) (xhci/mouse-active?) (!= (& (xhci/bluetooth-input-kind) 2) 0))]
+    (let [keys (or (.input-ready desktop) (wired/keyboard-active?) (!= (& (xhci/bluetooth-input-kind) 1) 0))
+          mouse (or (.input-ready desktop) (wired/mouse-active?) (!= (& (xhci/bluetooth-input-kind) 2) 0))]
       (when keys
         (rectangle! pixels
                     (+ (+ x 30) (* (.length desktop) 14))
@@ -347,7 +348,7 @@
         (label! pixels (+ left 24) (+ top 21) "TYPE THIS CODE ON THE KEYBOARD" ink)
         (label! pixels (+ left 24) (+ top 51) (slice::new text 6) ink)
         (label! pixels (+ left 24) (+ top 81) "THEN PRESS ENTER" ink)))
-    (when (or (.input-ready desktop) (xhci/mouse-active?) (!= (& (xhci/bluetooth-input-kind) 2) 0))
+    (when (or (.input-ready desktop) (wired/mouse-active?) (!= (& (xhci/bluetooth-input-kind) 2) 0))
       (cursor! pixels (.cursor-x desktop) (.cursor-y desktop)))
     (display/flip!)))
 
@@ -558,33 +559,8 @@
                                          (pointer! desktop dx dy buttons)))]
                   (set! changed (or changed dirty))))
           (None [] (do)))))
-    (let [usb-was-ready (xhci/keyboard-active?)]
-      (for [i (range 0 6)]
-        (match (xhci/poll-key!)
-          (None [] (break))
-          (Some [event]
-            (match event
-              (input/Event::Key [usage modifiers]
-                (set! changed (or (key! desktop usage modifiers) changed)))
-              (_ (do))))))
-      (when (and usb-was-ready (not (xhci/keyboard-active?)))
-        (set! changed true)))
-    (let [mouse-was-ready (xhci/mouse-active?)]
-      (for [i (range 0 32)]
-        (match (xhci/poll-mouse!)
-          (Some [event]
-                (match event
-                  (input/Event::Pointer [dx dy buttons]
-                                 (set! changed
-                                       (or (pointer! desktop dx dy buttons)
-                                           changed)))
-                  (_ (do))))
-          (None [] (break))))
-      (when (and mouse-was-ready (not (xhci/mouse-active?)))
-        (set! (.left-down desktop) false)
-        (set! (.dragging desktop) false)
-        (set! changed true)))
-    changed))
+    (wired/poll!)
+    (or (drain-queued-input! desktop) changed)))
 
 ; Wired polling preserves tracked Bluetooth completions on a shared event ring.
 (defn process-pairing-input! :cc (cc/NativeCc::C) [] (-> void)

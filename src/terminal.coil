@@ -15,6 +15,7 @@
 (import "bluetooth-le" :as le)
 (import "bluetooth-classic" :as classic)
 (import "hid-pointer" :as pointer)
+(import "usb-input" :as wired)
 (import "xhci" :as xhci)
 (import "mediatek-usb" :as btusb)
 (import "coil.primitive" :as primitive)
@@ -273,6 +274,7 @@
     (let [(mut length) 0]
       (while true
         (while (not (serial/ready?))
+          (when (xhci/service-ports!) (desktop/refresh!))
           (desktop/poll!)
           (when (or (desktop/take-native-rotation!) (native-gfx/frame-due?))
             (let [status (native-gfx/redraw!)]
@@ -329,9 +331,9 @@
                (not (desktop/input-ready?))
                (xhci/start-input! (+ dma 28672)))
       (desktop/refresh!)
-      (cond (and (xhci/keyboard-active?) (xhci/mouse-active?))
+      (cond (and (wired/keyboard-active?) (wired/mouse-active?))
               (serial/text! "Desktop ready: USB boot keyboard and mouse\n")
-            (xhci/keyboard-active?)
+            (wired/keyboard-active?)
               (serial/text! "Desktop ready: USB boot keyboard\n")
             :else (serial/text! "Desktop ready: USB boot mouse\n")))
     (when (and timed interactive)
@@ -468,6 +470,7 @@
                                     "Bluetooth Classic HID packet fixture failed\n")))
               (= command "bt-firmware")
                 (do (serial/text! (btusb/firmware-status)) (serial/text! "\n"))
+              (= command "usb") (wired/print!)
               (= command "xhci-key")
                 (do
                   (serial/text! (if timed

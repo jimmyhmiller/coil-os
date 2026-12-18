@@ -1,0 +1,956 @@
+(module usb-input)
+(import "bluetooth-debug" :as debug)
+(import "clock" :as clock)
+(import "coil.primitive" :as primitive)
+(import "hid-keyboard" :as keyboard)
+(import "input" :as input)
+(import "physical-memory" :as memory)
+(import "serial" :as serial)
+(import "usb-device" :use *)
+(import "xhci-transfer" :use *)
+
+; Wired keyboards, mice, and the USB 2 hubs in front of them, on one xHCI.
+; Ports are followed for as long as the controller runs, so boot discovery
+; and hotplug share the same path. Waiting is split into phases with
+; deadlines; only individual control transfers are synchronous.
+(export start! service! poll! print! keyboard-active? mouse-active? MAX-NODES)
+
+(const MAX-NODES 15)
+
+(const PIPES-PER-NODE 2)
+
+(const NO-NODE -1)
+
+; Each node has a device context, a control ring, two transfer rings, and a
+; page of report buffers. The input context and descriptor pages are shared.
+(const NODE-PAGES (: 5 u64))
+
+(const SHARED-PAGES (: 2 u64))
+
+(const REPORT-BYTES (: 2048 u64))
+
+(const ENUMERATION-ATTEMPTS 3)
+
+(const PIPE-ERROR-LIMIT 8)
+
+(const LOW-SPEED (: 2 u32))
+
+(const HIGH-SPEED (: 3 u32))
+
+; Write-one-to-clear change bits of PORTSC.
+(const PORT-CHANGES (: 0x00fe0000 u32))
+
+(const PORT-CONNECTION-CHANGE (: 0x00020000 u32))
+
+(const PORT-RESET-CHANGE (: 0x00200000 u32))
+
+(defsum PipeKind (Unused) (Keyboard) (Mouse) (HubStatus))
+
+(defstruct Pipe
+  [(kind PipeKind)
+   (running bool)
+   (endpoint TransferEndpoint)
+   (interface-number u32)
+   (bytes u64)
+   (pending u64)
+   (failure u32)          ; completion code awaiting recovery
+   (errors u32)           ; consecutive failures
+   (retry-at u64)
+   (reported bool)        ; an unusable report was already logged
+   (keys keyboard/State)])
+
+(defstruct Node
+  [(used bool)
+   (hub bool)
+   (ready bool)           ; hub ports are powered and can be serviced
+   (failed bool)
+   (parent i64)
+   (port u32)
+   (root-port u32)
+   (route u32)
+   (depth u32)
+   (slot u32)
+   (speed u32)
+   (translator u32)       ; slot and port of the transaction translator
+   (id u32)
+   (ports u32)
+   (changed u64)
+   (fresh u64)
+   (powered-at u64)
+   (memory u64)
+   (control ControlRing)])
+
+(defsum Phase (Idle) (Debounce) (Reset) (Recover))
+
+; One port at a time: a device answers at the default address after reset.
+(defstruct Work
+  [(phase Phase)
+   (parent i64)
+   (port u32)
+   (attempt u32)
+   (speed u32)
+   (next u64)
+   (deadline u64)])
+
+(defstruct Bus
+  [(active bool)
+   (rings (ptr Rings))
+   (op u64)
+   (dcbaa u64)
+   (stride u64)
+   (memory u64)
+   (root-ports u32)
+   (changed u64)
+   (fresh u64)
+   (next-scan u64)
+   (revision u32)
+   (work Work)
+   (nodes (array Node MAX-NODES))
+   (pipes (array Pipe 30))])
+
+(defstruct PortState
+  [(valid bool) (connected bool) (enabled bool) (resetting bool)
+   (changes bool) (connection-changed bool) (reset-done bool) (speed u32)])
+
+(defsum Outcome (Kept) (Unwanted) (Failed [(reason (slice u8))]))
+
+(defn the-bus [] (-> (ptr Bus))
+  (primitive/alloc-static Bus))
+
+(defn node-at [(bus (ptr Bus)) (i i64)] (-> (ptr Node))
+  (index (cast (ptr Node) (field bus nodes)) i))
+
+(defn pipe-at [(bus (ptr Bus)) (node i64) (i i64)] (-> (ptr Pipe))
+  (index (cast (ptr Pipe) (field bus pipes)) (+ (* node PIPES-PER-NODE) i)))
+
+(defn input-context [(bus (ptr Bus))] (-> u64)
+  (.memory bus))
+
+(defn scratch [(bus (ptr Bus))] (-> u64)
+  (+ (.memory bus) 4096))
+
+(defn port-bit [(port u32)] (-> u64)
+  (<< (: 1 u64) (cast u64 port)))
+
+(defn clear-pages! [(base u64) (pages u64)] (-> void)
+  (let [start (cast (ptr u64) base)]
+    (for [i (range 0 (cast i64 (* pages 512)))]
+      (primitive/volatile-store! (index start i) (: 0 u64)))))
+
+(defn kind-active? [(wanted-keyboard bool)] (-> bool)
+  (block :result
+    (let [bus (the-bus)]
+      (when (not (.active bus)) (return-from :result false))
+      (for [n (range 0 MAX-NODES)]
+        (for [p (range 0 PIPES-PER-NODE)]
+          (let [pipe (pipe-at bus n p)]
+            (when (and (.running pipe)
+                       (match (.kind pipe)
+                         (Keyboard [] wanted-keyboard)
+                         (Mouse [] (not wanted-keyboard))
+                         (_ false)))
+              (return-from :result true))))))
+    false))
+
+(defn keyboard-active? [] (-> bool) (kind-active? true))
+
+(defn mouse-active? [] (-> bool) (kind-active? false))
+
+(defn changed! [(bus (ptr Bus)) (message (slice u8))] (-> void)
+  (set! (.revision bus) (+ (.revision bus) 1))
+  (debug/record! message))
+
+; --- Reports -----------------------------------------------------------------
+
+(defn submit! [(bus (ptr Bus)) (node i64) (pipe (ptr Pipe))] (-> void)
+  (set! (.pending pipe)
+        (submit-tracked-data! (.rings bus)
+                              (.slot (node-at bus node))
+                              (field pipe endpoint)
+                              (.bytes pipe)
+                              (.size (field pipe endpoint))))
+  (when (= (.pending pipe) 0)
+    (set! (.running pipe) false)
+    (changed! bus "USB transfer table is full")))
+
+(defn signed-byte [(value u32)] (-> i64)
+  (if (>= value 128) (- (cast i64 value) 256) (cast i64 value)))
+
+(defn unusable! [(bus (ptr Bus)) (pipe (ptr Pipe)) (message (slice u8))] (-> void)
+  (when (not (.reported pipe))
+    (set! (.reported pipe) true)
+    (changed! bus message)))
+
+(defn accept! [(bus (ptr Bus)) (node i64) (pipe (ptr Pipe)) (length u32)] (-> void)
+  (let [bytes (.bytes pipe)]
+    (match (.kind pipe)
+      (Keyboard []
+        (if (!= length 8)
+            (unusable! bus pipe "USB keyboard sent a report outside the boot protocol")
+            (let [report (slice::new (cast (ptr u8) bytes) 8)
+                  presses (keyboard/apply-boot-report! (field pipe keys) report)]
+              (for [i (range 0 6)]
+                (when (!= (& presses (<< (: 1 u8) (cast u8 i))) 0)
+                  (input/enqueue! (input/Event::Key (get report (+ i 2)) (get report 0))))))))
+      (Mouse []
+        (if (< length 3)
+            (unusable! bus pipe "USB mouse sent a short boot report")
+            (input/enqueue!
+              (input/Event::Pointer
+                :x (signed-byte (byte-at bytes 1))
+                :y (signed-byte (byte-at bytes 2))
+                :buttons (cast u8 (& (byte-at bytes 0) 7))))))
+      (HubStatus []
+        (let [hub (node-at bus node)]
+          (for [i (range 0 (clamp-bytes length))]
+            (set! (.changed hub)
+                  (| (.changed hub)
+                     (<< (cast u64 (byte-at bytes (cast u64 i))) (cast u64 (* i 8))))))))
+      (Unused [] (do)))))
+
+(defn clamp-bytes [(length u32)] (-> i64)
+  (if (> length 8) 8 (cast i64 length)))
+
+; Collect finished reports. This issues no controller commands, so it is safe
+; while another driver on the same event ring is waiting.
+(defn poll! [] (-> void)
+  (let [bus (the-bus)]
+    (when (.active bus)
+      (for [n (range 0 MAX-NODES)]
+        (for [p (range 0 PIPES-PER-NODE)]
+          (let [pipe (pipe-at bus n p)]
+            (when (and (.running pipe) (!= (.pending pipe) 0))
+              (let [completion (poll-completion! (.rings bus) 32 (.pending pipe))
+                    code (>> completion 8)]
+                (when (!= completion 0)
+                  (set! (.pending pipe) 0)
+                  (if (or (= code 1) (= code 13))
+                      (do
+                        (set! (.errors pipe) 0)
+                        (accept! bus n pipe
+                                 (data-length (.rings bus) completion
+                                              (.size (field pipe endpoint))))
+                        ; A hub repeats its status until the ports are serviced.
+                        (match (.kind pipe)
+                          (HubStatus [] (do))
+                          (_ (submit! bus n pipe))))
+                      (do
+                        (set! (.failure pipe) code)
+                        (set! (.errors pipe) (+ (.errors pipe) 1))
+                        (set! (.retry-at pipe)
+                              (clock/deadline (cast u64 (* (.errors pipe) 20)))))))))))))))
+
+(defn recover-pipe! [(bus (ptr Bus)) (n i64) (pipe (ptr Pipe))] (-> void)
+  (let [node (node-at bus n)
+        endpoint (field pipe endpoint)
+        dci (.dci endpoint)
+        code (.failure pipe)]
+    (set! (.failure pipe) 0)
+    (if (and (<= (.errors pipe) PIPE-ERROR-LIMIT)
+             (restart-endpoint! (.rings bus) (.slot node) dci
+                                (.ring endpoint) (.next endpoint) (.cycle endpoint))
+             ; A stall also halts the endpoint inside the device.
+             (or (!= code 6)
+                 (control! bus node
+                           (| 0x0102 (<< (cast u64 (| (>> dci 1) 0x80)) 32))
+                           0)))
+        (submit! bus n pipe)
+        (do
+          (set! (.running pipe) false)
+          (changed! bus "USB input pipe stopped after repeated errors")))))
+
+(defn recover-pipes! [(bus (ptr Bus))] (-> void)
+  (for [n (range 0 MAX-NODES)]
+    (for [p (range 0 PIPES-PER-NODE)]
+      (let [pipe (pipe-at bus n p)]
+        (when (and (.running pipe) (!= (.failure pipe) 0)
+                   (clock/expired? (.retry-at pipe)))
+          (recover-pipe! bus n pipe))))))
+
+; --- Control requests --------------------------------------------------------
+
+(defn control! [(bus (ptr Bus)) (node (ptr Node)) (setup u64) (bytes u64)] (-> bool)
+  (let [ring (field node control)]
+    (or (control-transfer! (.rings bus) (.slot node) ring setup bytes)
+        (and (restart-endpoint! (.rings bus) (.slot node) 1
+                                (.base ring) (.next ring) (.cycle ring))
+             (control-transfer! (.rings bus) (.slot node) ring setup bytes)))))
+
+(defn hub-port-request! [(bus (ptr Bus)) (hub (ptr Node)) (request u64)
+                         (feature u64) (port u32)] (-> bool)
+  (let [done (control! bus hub
+                       (| request (<< feature 16) (<< (cast u64 port) 32))
+                       0)]
+    (when (not done) (hub-failed! bus hub))
+    done))
+
+; The parent port reports an unplugged hub and removes it. Until then, stop
+; asking a hub that no longer answers.
+(defn hub-failed! [(bus (ptr Bus)) (hub (ptr Node))] (-> void)
+  (when (not (.failed hub))
+    (set! (.failed hub) true)
+    (changed! bus "USB hub stopped responding")))
+
+; --- Ports -------------------------------------------------------------------
+
+(defn root-register [(bus (ptr Bus)) (port u32)] (-> u64)
+  (+ (.op bus) 0x400 (* (cast u64 (- port 1)) 16)))
+
+; Keep power, wake and indicator settings. Every other writable bit acts on
+; the port when it is one.
+(defn write-root! [(bus (ptr Bus)) (port u32) (bits u32)] (-> void)
+  (let [register (root-register bus port)]
+    (write32! register (| (& (read32 register) 0x0e00c200) bits))))
+
+(defn root-state [(bus (ptr Bus)) (port u32)] (-> PortState)
+  (let [status (read32 (root-register bus port))]
+    (PortState
+      :valid (!= status 0xffffffff)
+      :connected (!= (& status 1) 0)
+      :enabled (!= (& status 2) 0)
+      :resetting (!= (& status 0x10) 0)
+      :changes (!= (& status PORT-CHANGES) 0)
+      :connection-changed (!= (& status PORT-CONNECTION-CHANGE) 0)
+      :reset-done (!= (& status PORT-RESET-CHANGE) 0)
+      :speed (& (>> status 10) 15))))
+
+(defn hub-state! [(bus (ptr Bus)) (hub (ptr Node)) (port u32)] (-> PortState)
+  (let [bytes (scratch bus)
+        valid (control! bus hub
+                        (| 0x00a3 (<< (cast u64 port) 32) (<< (: 4 u64) 48))
+                        bytes)
+        status (if valid (read32 bytes) 0)]
+    (when (not valid) (hub-failed! bus hub))
+    (PortState
+      :valid valid
+      :connected (!= (& status 1) 0)
+      :enabled (!= (& status 2) 0)
+      :resetting (!= (& status 0x10) 0)
+      :changes (!= (& status 0x001f0000) 0)
+      :connection-changed (!= (& status 0x00010000) 0)
+      :reset-done (!= (& status 0x00100000) 0)
+      :speed (cond (!= (& status 0x400) 0) HIGH-SPEED
+                   (!= (& status 0x200) 0) LOW-SPEED
+                   :else 1))))
+
+(defn port-state! [(bus (ptr Bus)) (parent i64) (port u32)] (-> PortState)
+  (if (= parent NO-NODE)
+      (root-state bus port)
+      (hub-state! bus (node-at bus parent) port)))
+
+(defn acknowledge-port! [(bus (ptr Bus)) (parent i64) (port u32)] (-> void)
+  (if (= parent NO-NODE)
+      (write-root! bus port PORT-CHANGES)
+      ; The five hub port change features are consecutive, from C_PORT_CONNECTION.
+      (for [feature (range 16 21)]
+        (when (not (hub-port-request! bus (node-at bus parent) 0x0123
+                                      (cast u64 feature) port))
+          (break)))))
+
+(defn reset-port! [(bus (ptr Bus)) (parent i64) (port u32)] (-> void)
+  (if (= parent NO-NODE)
+      (write-root! bus port 0x10)
+      (do (hub-port-request! bus (node-at bus parent) 0x0323 4 port) (do))))
+
+; Leave an unused device disabled, so that a later owner resets it first.
+(defn disable-port! [(bus (ptr Bus)) (parent i64) (port u32)] (-> void)
+  (if (= parent NO-NODE)
+      (write-root! bus port 2)
+      (do (hub-port-request! bus (node-at bus parent) 0x0123 1 port) (do))))
+
+(defn find-child [(bus (ptr Bus)) (parent i64) (port u32)] (-> i64)
+  (block :result
+    (for [i (range 0 MAX-NODES)]
+      (let [node (node-at bus i)]
+        (when (and (.used node) (= (.parent node) parent) (= (.port node) port))
+          (return-from :result i))))
+    NO-NODE))
+
+(defn disable-slot! [(bus (ptr Bus)) (slot u32)] (-> bool)
+  (if (= (>> (command! (.rings bus) 0 (| (<< slot 24) 0x2800)) 8) 1)
+      (do (write64! (+ (.dcbaa bus) (* (cast u64 slot) 8)) 0) true)
+      false))
+
+; Forget a device and everything behind it.
+(defn remove! [(bus (ptr Bus)) (i i64)] (-> void)
+  (for [child (range 0 MAX-NODES)]
+    (when (and (.used (node-at bus child)) (= (.parent (node-at bus child)) i))
+      (remove! bus child)))
+  (let [node (node-at bus i)]
+    (for [p (range 0 PIPES-PER-NODE)]
+      (let [pipe (pipe-at bus i p)]
+        (discard-tracked! (.rings bus) (.pending pipe))
+        (match (.kind pipe)
+          (Mouse [] (input/release-pointer!))
+          (_ (do)))
+        (set! (.running pipe) false)
+        (set! (.pending pipe) 0)
+        (set! (.kind pipe) (PipeKind::Unused))))
+    (if (disable-slot! bus (.slot node))
+        (do
+          (set! (.used node) false)
+          (changed! bus (if (.hub node) "USB hub removed" "USB input removed")))
+        (do
+          ; The controller may still use this memory. Retire the node for good.
+          (set! (.parent node) -2)
+          (set! (.hub node) false)
+          (changed! bus "xHCI could not release a USB slot")))))
+
+; --- Enumeration -------------------------------------------------------------
+
+(defn free-node [(bus (ptr Bus))] (-> i64)
+  (block :result
+    (for [i (range 0 MAX-NODES)]
+      (when (not (.used (node-at bus i))) (return-from :result i)))
+    NO-NODE))
+
+(defn address-device! [(bus (ptr Bus)) (node (ptr Node))] (-> (slice u8))
+  (block :result
+    (let [rings (.rings bus)
+          speed (.speed node)
+          slot (.slot node)
+          input (input-context bus)
+          bytes (scratch bus)
+          slot-context (+ input (.stride bus))
+          endpoint (+ input (* (.stride bus) 2))
+          packet (if (= speed HIGH-SPEED) (: 64 u32) (: 8 u32))]
+      (clear-pages! input 1)
+      (write64! (+ (.dcbaa bus) (* (cast u64 slot) 8)) (.memory node))
+      (write32! (+ input 4) 3)
+      (write32! slot-context (| (.route node) (<< speed 20) 0x08000000))
+      (write32! (+ slot-context 4) (<< (.root-port node) 16))
+      (write32! (+ slot-context 8) (.translator node))
+      (write32! (+ endpoint 4) (| (<< packet 16) 0x26))
+      (write64! (+ endpoint 8) (| (.base (field node control)) 1))
+      (write32! (+ endpoint 16) 8)
+      (when (!= (>> (command! rings input (| (<< slot 24) 0x2c00)) 8) 1)
+        (return-from :result "USB device did not accept an address"))
+      ; Read eight bytes before relying on bMaxPacketSize0.
+      (when (not (and (request-descriptor! rings slot (field node control) bytes 1 8)
+                      (= (& (read32 bytes) 0xffff) 0x0112)))
+        (return-from :result "USB device descriptor transfer failed"))
+      (let [reported (byte-at bytes 7)]
+        (when (and (= speed 1) (!= reported packet))
+          (when (not (or (= reported 16) (= reported 32) (= reported 64)))
+            (return-from :result "Invalid USB endpoint zero packet size"))
+          (write32! (+ input 4) 2)
+          (write32! (+ endpoint 4) (| (<< reported 16) 0x26))
+          (when (!= (>> (command! rings input (| (<< slot 24) 0x3400)) 8) 1)
+            (return-from :result "USB endpoint zero update failed"))))
+      (when (not (and (request-descriptor! rings slot (field node control) bytes 1 18)
+                      (= (& (read32 bytes) 0xffff) 0x0112)))
+        (return-from :result "USB device descriptor transfer failed"))
+      (set! (.id node) (read32 (+ bytes 8)))
+      (set! (.hub node) (= (byte-at bytes 4) 9))
+      "")))
+
+; Leave the first configuration in the scratch page and return its size.
+(defn read-configuration! [(bus (ptr Bus)) (node (ptr Node))] (-> u64)
+  (let [rings (.rings bus)
+        bytes (scratch bus)
+        control (field node control)]
+    (if (not (and (request-descriptor! rings (.slot node) control bytes 2 9)
+                  (= (& (read32 bytes) 0xffff) 0x0209)))
+        0
+        (let [size (>> (read32 bytes) 16)]
+          (if (and (>= size 9)
+                   (<= size 4096)
+                   (request-descriptor! rings (.slot node) control bytes 2 size)
+                   (= (>> (read32 bytes) 16) size)
+                   (configuration-valid? bytes (cast u64 size)))
+              (cast u64 size)
+              0)))))
+
+; Choose one status endpoint on a hub, or the first boot keyboard and the
+; first boot mouse of an input device. One receiver can present both.
+(defn select-pipes! [(bus (ptr Bus)) (i i64) (size u64)] (-> u32)
+  (let [node (node-at bus i)
+        bytes (scratch bus)
+        context (DeviceContext
+                  :input (input-context bus)
+                  :output (.memory node)
+                  :stride (.stride bus)
+                  :speed (.speed node)
+                  :data-rings (+ (.memory node) 8192))
+        (mut offset) (: 0 u64)
+        (mut kind) (PipeKind::Unused)
+        (mut interface) (: 0 u32)
+        (mut keyboard) false
+        (mut mouse) false
+        (mut count) 0
+        (mut mask) (: 1 u32)]
+    (while (and (< offset size) (< count PIPES-PER-NODE))
+      (let [descriptor (+ bytes offset)
+            length (cast u64 (byte-at descriptor 0))
+            type (byte-at descriptor 1)]
+        (when (and (= type 4) (>= length 9))
+          (let [class (byte-at descriptor 5)
+                boot (and (= class 3) (= (byte-at descriptor 6) 1)
+                          (= (byte-at descriptor 3) 0))
+                protocol (byte-at descriptor 7)]
+            (set! interface (byte-at descriptor 2))
+            (set! kind
+                  (cond (.hub node)
+                          (if (and (= class 9) (= (byte-at descriptor 3) 0))
+                              (PipeKind::HubStatus)
+                              (PipeKind::Unused))
+                        (and boot (= protocol 1) (not keyboard)) (PipeKind::Keyboard)
+                        (and boot (= protocol 2) (not mouse)) (PipeKind::Mouse)
+                        :else (PipeKind::Unused)))))
+        (when (and (= type 5) (>= length 7)
+                   (match kind (Unused [] false) (_ true))
+                   (= (& (byte-at descriptor 3) 3) 3)
+                   (!= (& (byte-at descriptor 2) 0x80) 0))
+          (let [ring (+ (.memory node) 8192 (* (cast u64 count) 4096))
+                dci (install-endpoint! context descriptor ring)
+                bit (<< (: 1 u32) dci)]
+            (when (and (!= dci 0) (= (& mask bit) 0))
+              (let [pipe (pipe-at bus i count)]
+                (store! pipe (zeroed Pipe))
+                (set! (.kind pipe) kind)
+                (set! (.bytes pipe)
+                      (+ (.memory node) 16384 (* (cast u64 count) REPORT-BYTES)))
+                (set! (.endpoint pipe)
+                      (TransferEndpoint
+                        :ring ring
+                        :dci dci
+                        :size (& (| (byte-at descriptor 4) (<< (byte-at descriptor 5) 8)) 0x7ff)
+                        :next 0
+                        :cycle 1))
+                (set! (.interface-number pipe) interface))
+              (match kind
+                (Keyboard [] (set! keyboard true))
+                (Mouse [] (set! mouse true))
+                (_ (do)))
+              (set! mask (| mask bit))
+              (set! count (+ count 1))
+              ; Later endpoints of this interface are not input reports.
+              (set! kind (PipeKind::Unused)))))
+        (set! offset (+ offset length))))
+    (if (= count 0) 0 mask)))
+
+(defn highest-endpoint [(mask u32)] (-> u32)
+  (let [(mut largest) (: 1 u32)]
+    (for [i (range 1 32)]
+      (when (!= (& mask (<< (: 1 u32) (cast u32 i))) 0) (set! largest (cast u32 i))))
+    largest))
+
+; Install the selected endpoints and, for a hub, its port count and the think
+; time that the controller needs to schedule its transaction translator.
+(defn configure-pipes! [(bus (ptr Bus)) (node (ptr Node)) (mask u32)
+                        (think-time u32)] (-> bool)
+  (let [input (input-context bus)
+        target (+ input (.stride bus))
+        source (.memory node)
+        hub (.hub node)]
+    (write32! input 0)
+    (write32! (+ input 4) mask)
+    (write32! target (| (& (read32 source) 0x07ffffff)
+                        (<< (highest-endpoint mask) 27)
+                        (if hub (: 0x04000000 u32) 0)))
+    (write32! (+ target 4) (| (read32 (+ source 4)) (if hub (<< (.ports node) 24) 0)))
+    (write32! (+ target 8) (| (read32 (+ source 8)) (<< think-time 16)))
+    (write32! (+ target 12) 0)
+    (= (>> (command! (.rings bus) input (| (<< (.slot node) 24) 0x3000)) 8) 1)))
+
+(defn start-hub! [(bus (ptr Bus)) (node (ptr Node)) (mask u32) (configuration u32)]
+  (-> (slice u8))
+  (block :result
+    (let [bytes (scratch bus)]
+      (write32! bytes 0)
+      (when (not (and (control! bus node (| 0x290006a0 (<< (: 9 u64) 48)) bytes)
+                      (= (byte-at bytes 1) 0x29)))
+        (return-from :result "USB hub descriptor transfer failed"))
+      (let [ports (byte-at bytes 2)
+            think-time (if (= (.speed node) HIGH-SPEED) (& (>> (byte-at bytes 3) 5) 3) 0)
+            power-delay (* (cast u64 (byte-at bytes 5)) 2)]
+        ; A route string can name only fifteen ports.
+        (when (or (= ports 0) (> ports 15))
+          (return-from :result "Unsupported USB hub port count"))
+        (set! (.ports node) ports)
+        (when (not (configure-pipes! bus node mask think-time))
+          (return-from :result "USB hub endpoint configuration failed"))
+        (when (not (select-configuration! (.rings bus) (.slot node)
+                                          (field node control) configuration))
+          (return-from :result "USB hub configuration failed"))
+        (for [port (range 1 (+ (cast i64 ports) 1))]
+          (when (not (hub-port-request! bus node 0x0323 8 (cast u32 port)))
+            (return-from :result "USB hub port power failed")))
+        (set! (.powered-at node) (clock/deadline (if (< power-delay 100) 100 power-delay))))
+      "")))
+
+(defn start-reports! [(bus (ptr Bus)) (i i64) (mask u32) (configuration u32)]
+  (-> (slice u8))
+  (block :result
+    (let [node (node-at bus i)]
+      (when (not (configure-pipes! bus node mask 0))
+        (return-from :result "USB input endpoint configuration failed"))
+      (when (not (select-configuration! (.rings bus) (.slot node)
+                                        (field node control) configuration))
+        (return-from :result "USB input configuration failed"))
+      (for [p (range 0 PIPES-PER-NODE)]
+        (let [pipe (pipe-at bus i p)]
+          (match (.kind pipe)
+            (Unused [] (do))
+            (_
+              ; HID SET_PROTOCOL, boot protocol, addressed to the interface.
+              (when (not (control! bus node
+                                   (| 0x0b21 (<< (cast u64 (.interface-number pipe)) 32))
+                                   0))
+                (return-from :result "USB input rejected the boot protocol"))))))
+      (for [p (range 0 PIPES-PER-NODE)]
+        (let [pipe (pipe-at bus i p)]
+          (match (.kind pipe)
+            (Unused [] (do))
+            (_ (set! (.running pipe) true)
+               (submit! bus i pipe)))))
+      "")))
+
+(defn create-node! [(bus (ptr Bus)) (i i64) (parent i64) (port u32) (speed u32)
+                    (slot u32)] (-> void)
+  (let [node (node-at bus i)
+        pages (+ (.memory bus) (* (+ SHARED-PAGES (* (cast u64 i) NODE-PAGES)) 4096))]
+    (clear-pages! pages NODE-PAGES)
+    (store! node (zeroed Node))
+    (for [p (range 0 PIPES-PER-NODE)]
+      (store! (pipe-at bus i p) (zeroed Pipe))
+      (set! (.kind (pipe-at bus i p)) (PipeKind::Unused)))
+    (set! (.used node) true)
+    (set! (.parent node) parent)
+    (set! (.port node) port)
+    (set! (.speed node) speed)
+    (set! (.slot node) slot)
+    (set! (.memory node) pages)
+    (set! (.control node) (ControlRing :base (+ pages 4096) :next 0 :cycle 1))
+    (if (= parent NO-NODE)
+        (set! (.root-port node) port)
+        (let [above (node-at bus parent)]
+          (set! (.root-port node) (.root-port above))
+          (set! (.depth node) (+ (.depth above) 1))
+          (set! (.route node) (| (.route above) (<< port (* (.depth above) 4))))
+          ; A slower device reaches a high-speed hub through the translator in
+          ; the last high-speed hub on its path.
+          (when (!= speed HIGH-SPEED)
+            (set! (.translator node)
+                  (if (= (.speed above) HIGH-SPEED)
+                      (| (.slot above) (<< port 8))
+                      (.translator above))))))))
+
+(defn describe! [(bus (ptr Bus)) (i i64)] (-> Outcome)
+  (block :result
+    (let [node (node-at bus i)
+          addressed (address-device! bus node)]
+      (when (!= addressed "") (return-from :result (Outcome::Failed addressed)))
+      (when (and (.hub node) (>= (.depth node) 5))
+        (return-from :result (Outcome::Failed "USB hubs are nested too deeply")))
+      (let [size (read-configuration! bus node)]
+        (when (= size 0)
+          (return-from :result (Outcome::Failed "USB configuration transfer failed")))
+        (let [configuration (byte-at (scratch bus) 5)
+              mask (select-pipes! bus i size)]
+          (when (= mask 0)
+            (return-from :result
+              (if (.hub node)
+                  (Outcome::Failed "USB hub has no status endpoint")
+                  (Outcome::Unwanted))))
+          (let [status (if (.hub node)
+                           (start-hub! bus node mask configuration)
+                           (start-reports! bus i mask configuration))]
+            (if (= status "") (Outcome::Kept) (Outcome::Failed status))))))))
+
+(defn discard-node! [(bus (ptr Bus)) (i i64)] (-> void)
+  (let [node (node-at bus i)]
+    (for [p (range 0 PIPES-PER-NODE)]
+      (let [pipe (pipe-at bus i p)]
+        (discard-tracked! (.rings bus) (.pending pipe))
+        (set! (.running pipe) false)
+        (set! (.pending pipe) 0)
+        (set! (.kind pipe) (PipeKind::Unused))))
+    (if (disable-slot! bus (.slot node))
+        (set! (.used node) false)
+        (do
+          (set! (.parent node) -2)
+          (set! (.hub node) false)
+          (changed! bus "xHCI could not release a USB slot")))))
+
+(defn enumerate! [(bus (ptr Bus)) (parent i64) (port u32) (speed u32)] (-> Outcome)
+  (block :result
+    (let [i (free-node bus)]
+      (when (= i NO-NODE)
+        (changed! bus "Too many USB devices; one was ignored")
+        (return-from :result (Outcome::Unwanted)))
+      (let [enabled (command! (.rings bus) 0 0x2400)
+            slot (& enabled 0xff)]
+        (when (or (!= (>> enabled 8) 1) (= slot 0))
+          (return-from :result (Outcome::Failed "xHCI has no free USB slot")))
+        (create-node! bus i parent port speed slot)
+        (let [outcome (describe! bus i)]
+          (match outcome
+            (Kept []
+              (changed! bus
+                        (cond (.hub (node-at bus i)) "USB hub connected"
+                              :else "USB input connected")))
+            (_ (discard-node! bus i)))
+          outcome)))))
+
+; --- Port work ---------------------------------------------------------------
+
+(defn finish-work! [(bus (ptr Bus))] (-> void)
+  (set! (.phase (field bus work)) (Phase::Idle)))
+
+(defn begin-reset! [(bus (ptr Bus))] (-> void)
+  (let [work (field bus work)]
+    (reset-port! bus (.parent work) (.port work))
+    (set! (.next work) (clock/deadline 10))
+    (set! (.deadline work) (clock/deadline 500))
+    (set! (.phase work) (Phase::Reset))))
+
+(defn retry-work! [(bus (ptr Bus)) (reason (slice u8))] (-> void)
+  (let [work (field bus work)]
+    (set! (.attempt work) (+ (.attempt work) 1))
+    (if (< (.attempt work) ENUMERATION-ATTEMPTS)
+        (begin-reset! bus)
+        (do
+          (changed! bus reason)
+          (disable-port! bus (.parent work) (.port work))
+          (finish-work! bus)))))
+
+(defn begin-port! [(bus (ptr Bus)) (parent i64) (port u32) (fresh bool)] (-> void)
+  (block :done
+    (let [state (port-state! bus parent port)
+          child (find-child bus parent port)]
+      (when (not (.valid state)) (return-from :done (do)))
+      (when (.changes state) (acknowledge-port! bus parent port))
+      (let [stale (and (!= child NO-NODE)
+                       (or (.connection-changed state) (not (.connected state))
+                           (not (.enabled state))))]
+        (when stale (remove! bus child))
+        (when (or (not (.connected state))
+                  (not (or stale fresh (.connection-changed state)))
+                  (and (= parent NO-NODE)
+                       ; SuperSpeed ports carry no input devices. The Bluetooth
+                       ; driver may own another root port of this controller.
+                       (or (> (.speed state) HIGH-SPEED)
+                           (assigned-root-port? (.dcbaa bus) (.op bus) port))))
+          (return-from :done (do)))
+        (store! (field bus work)
+                (Work
+                  :phase (Phase::Debounce)
+                  :parent parent
+                  :port port
+                  :attempt 0
+                  :speed 0
+                  :next 0
+                  :deadline (clock/deadline 100)))))))
+
+(defn advance-work! [(bus (ptr Bus))] (-> void)
+  (let [work (field bus work)
+        parent (.parent work)
+        port (.port work)]
+    (match (.phase work)
+      (Idle [] (do))
+      (Debounce []
+        (when (clock/expired? (.deadline work))
+          (let [state (port-state! bus parent port)]
+            (cond (not (.valid state)) (finish-work! bus)
+                  ; Still bouncing. Look at the port again from the start.
+                  (.connection-changed state)
+                    (do
+                      (look-again! bus parent port)
+                      (finish-work! bus))
+                  (not (.connected state)) (finish-work! bus)
+                  :else (begin-reset! bus)))))
+      (Reset []
+        (when (clock/expired? (.next work))
+          (set! (.next work) (clock/deadline 10))
+          (let [state (port-state! bus parent port)]
+            (cond (not (.valid state)) (finish-work! bus)
+                  (or (.connection-changed state) (not (.connected state)))
+                    (do
+                      (look-again! bus parent port)
+                      (finish-work! bus))
+                  (and (.reset-done state) (not (.resetting state)) (.enabled state))
+                    (do
+                      (acknowledge-port! bus parent port)
+                      (set! (.speed work) (.speed state))
+                      (set! (.deadline work) (clock/deadline 20))
+                      (set! (.phase work) (Phase::Recover)))
+                  (clock/expired? (.deadline work))
+                    (retry-work! bus "USB port reset failed")))))
+      (Recover []
+        (when (clock/expired? (.deadline work))
+          (if (> (.speed work) HIGH-SPEED)
+              (finish-work! bus)
+              (match (enumerate! bus parent port (.speed work))
+                (Kept [] (finish-work! bus))
+                (Unwanted []
+                  (disable-port! bus parent port)
+                  (finish-work! bus))
+                (Failed [reason] (retry-work! bus reason)))))))))
+
+(defn look-again! [(bus (ptr Bus)) (parent i64) (port u32)] (-> void)
+  (if (= parent NO-NODE)
+      (set! (.changed bus) (| (.changed bus) (port-bit port)))
+      (let [hub (node-at bus parent)]
+        (set! (.changed hub) (| (.changed hub) (port-bit port))))))
+
+(defn scan-root! [(bus (ptr Bus))] (-> void)
+  (when (clock/expired? (.next-scan bus))
+    (set! (.next-scan bus) (clock/deadline 50))
+    (for [i (range 1 (+ (cast i64 (.root-ports bus)) 1))]
+      (let [port (cast u32 i)]
+        (when (.connection-changed (root-state bus port))
+          (look-again! bus NO-NODE port))))))
+
+(defn lowest-port [(mask u64) (last u32)] (-> u32)
+  (block :result
+    (for [port (range 1 (+ (cast i64 last) 1))]
+      (when (!= (& mask (port-bit (cast u32 port))) 0)
+        (return-from :result (cast u32 port))))
+    0))
+
+(defn service-hub! [(bus (ptr Bus)) (i i64)] (-> void)
+  (let [hub (node-at bus i)
+        pipe (pipe-at bus i 0)
+        port (lowest-port (.changed hub) (.ports hub))]
+    (cond (not (.ready hub))
+            (when (clock/expired? (.powered-at hub))
+              (let [every (- (port-bit (+ (.ports hub) 1)) 2)]
+                (set! (.changed hub) every)
+                (set! (.fresh hub) every)
+                (set! (.ready hub) true)))
+          (!= port 0)
+            (let [bit (port-bit port)
+                  fresh (!= (& (.fresh hub) bit) 0)]
+              (set! (.changed hub) (& (.changed hub) (^ bit 0xffffffffffffffff)))
+              (set! (.fresh hub) (& (.fresh hub) (^ bit 0xffffffffffffffff)))
+              (begin-port! bus i port fresh))
+          :else
+            (do
+              ; Bit zero reports the hub itself: local power and over-current.
+              (when (!= (& (.changed hub) 1) 0)
+                (for [feature (range 0 2)]
+                  (when (not (control! bus hub (| 0x0120 (<< (cast u64 feature) 16)) 0))
+                    (hub-failed! bus hub)
+                    (break))))
+              (set! (.changed hub) 0)
+              (when (and (not (.failed hub)) (= (.pending pipe) 0) (= (.failure pipe) 0))
+                (when (or (.running pipe) (= (.errors pipe) 0))
+                  (set! (.running pipe) true)
+                  (submit! bus i pipe)))))))
+
+(defn idle? [(bus (ptr Bus))] (-> bool)
+  (match (.phase (field bus work)) (Idle [] true) (_ false)))
+
+; Find the next port that needs attention, starting with the root ports.
+(defn choose-work! [(bus (ptr Bus))] (-> void)
+  (let [port (lowest-port (.changed bus) (.root-ports bus))]
+    (if (!= port 0)
+        (let [keep (^ (port-bit port) 0xffffffffffffffff)
+              fresh (!= (& (.fresh bus) (port-bit port)) 0)]
+          (set! (.changed bus) (& (.changed bus) keep))
+          (set! (.fresh bus) (& (.fresh bus) keep))
+          (begin-port! bus NO-NODE port fresh))
+        (for [i (range 0 MAX-NODES)]
+          (let [node (node-at bus i)]
+            (when (and (.used node) (.hub node) (not (.failed node)))
+              (service-hub! bus i)
+              (when (not (idle? bus)) (break))))))))
+
+; Returns true when a device appeared, disappeared, or stopped working.
+(defn service! [] (-> bool)
+  (let [bus (the-bus)
+        before (.revision bus)]
+    (when (.active bus)
+      (poll!)
+      (recover-pipes! bus)
+      (scan-root! bus)
+      (if (idle? bus) (choose-work! bus) (advance-work! bus)))
+    (!= (.revision bus) before)))
+
+(defn settled? [(bus (ptr Bus))] (-> bool)
+  (block :result
+    (when (or (not (idle? bus)) (!= (.changed bus) 0)) (return-from :result false))
+    (for [i (range 0 MAX-NODES)]
+      (let [node (node-at bus i)]
+        (when (and (.used node) (.hub node) (not (.failed node))
+                   (or (not (.ready node)) (!= (.changed node) 0)))
+          (return-from :result false))))
+    true))
+
+; Take over a running controller and wait until its devices are known. The
+; result says whether a keyboard or mouse is ready.
+(defn start! [(rings (ptr Rings)) (base u64) (op u64) (dcbaa u64)] (-> bool)
+  (block :result
+    (let [bus (the-bus)
+          memory (if (= (.memory bus) 0)
+                     (memory/allocate! (+ SHARED-PAGES (* (cast u64 MAX-NODES) NODE-PAGES))
+                                       4096 0x100000000)
+                     (.memory bus))
+          ports (>> (read32 (+ base 4)) 24)]
+      (when (= memory 0)
+        (debug/record! "USB input memory unavailable")
+        (return-from :result false))
+      (store! bus (zeroed Bus))
+      (set! (.memory bus) memory)
+      (set! (.rings bus) rings)
+      (set! (.op bus) op)
+      (set! (.dcbaa bus) dcbaa)
+      (set! (.stride bus) (if (= (& (read32 (+ base 0x10)) 4) 0) 32 64))
+      (when (> ports 63) (debug/record! "USB root ports above 63 are ignored"))
+      (set! (.root-ports bus) (if (> ports 63) 63 ports))
+      (finish-work! bus)
+      (let [every (- (port-bit (.root-ports bus)) 1)]
+        (set! (.changed bus) (<< every 1))
+        (set! (.fresh bus) (<< every 1)))
+      (set! (.active bus) true)
+      (let [end (clock/deadline 8000)
+            (mut quiet) (clock/deadline 500)]
+        (while (and (not (clock/expired? end)) (not (clock/expired? quiet)))
+          (service!)
+          (when (not (settled? bus)) (set! quiet (clock/deadline 200)))))
+      (when (or (keyboard-active?) (mouse-active?)) (return-from :result true))
+      ; The caller halts the controller, which ends every transfer.
+      (set! (.active bus) false))
+    false))
+
+; --- Listing -----------------------------------------------------------------
+
+(defn digit! [(value u32)] (-> void)
+  (when (>= value 10) (digit! (/ value 10)))
+  (serial/write! (cast u8 (+ 48 (% value 10)))))
+
+(defn print-node! [(bus (ptr Bus)) (i i64)] (-> void)
+  (let [node (node-at bus i)]
+    (for [level (range 0 (cast i64 (.depth node)))] (serial/text! "  "))
+    (serial/text! "port ")
+    (digit! (.port node))
+    (serial/text! (case (.speed node) 1 " full " 2 " low " 3 " high " " unknown "))
+    (for [shift [(: 8 u32) 0 24 16]]
+      (serial/hex! (cast u8 (& (>> (.id node) shift) 255)))
+      (when (= shift 0) (serial/text! ":")))
+    (when (.hub node)
+      (serial/text! " hub, ")
+      (digit! (.ports node))
+      (serial/text! (if (.failed node) " ports, not responding" " ports")))
+    (for [p (range 0 PIPES-PER-NODE)]
+      (let [pipe (pipe-at bus i p)]
+        (match (.kind pipe)
+          (Keyboard [] (serial/text! (if (.running pipe) " keyboard" " keyboard (stopped)")))
+          (Mouse [] (serial/text! (if (.running pipe) " mouse" " mouse (stopped)")))
+          (_ (do)))))
+    (serial/text! "\n")
+    (print-children! bus i)))
+
+(defn print-children! [(bus (ptr Bus)) (parent i64)] (-> void)
+  (for [i (range 0 MAX-NODES)]
+    (let [node (node-at bus i)]
+      (when (and (.used node) (= (.parent node) parent)) (print-node! bus i)))))
+
+(defn print! [] (-> void)
+  (let [bus (the-bus)]
+    (if (.active bus)
+        (do
+          (serial/text! "Wired USB input\n")
+          (print-children! bus NO-NODE))
+        (serial/text! "Wired USB input is not running\n"))))

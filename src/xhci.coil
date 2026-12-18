@@ -7,7 +7,8 @@
 (import "paging" :as paging)
 (import "usb-bluetooth" :as bluetooth)
 (import "hid-keyboard" :as keyboard)
-(import "input" :as input)
+(import "usb-device" :use *)
+(import "usb-input" :as wired)
 (import "xhci-transfer" :use *)
 (import "mediatek-usb" :as btusb)
 
@@ -16,10 +17,7 @@
         probe-framework-bluetooth!
         probe-bluetooth-peer!
         start-input!
-        keyboard-active?
-        poll-key!
-        mouse-active?
-        poll-mouse!
+        service-ports!
         poll-bluetooth!
         bluetooth-input-kind
         observed-bluetooth-input-kind
@@ -28,60 +26,17 @@
         verify-legacy-handoff!
         PAGES)
 
-(defstruct DesktopDevice
-  [(running bool)
-   (endpoint TransferEndpoint)
-   (slot u32)
-   (bytes u64)
-   (pending u64)])
-
 (defstruct DesktopUsb
   [(owned bool)
    (physical-base u64) (base u64) (op u64) (dma u64)
    (bluetooth-slot u32)
-   (rings Rings)
-   (keyboard DesktopDevice)
-   (mouse DesktopDevice)
-   (keys keyboard/State)
-   (presses u8)
-   (mouse-report bool)])
+   (rings Rings)])
 
 (defn desktop-usb [] (-> (ptr DesktopUsb))
   (primitive/alloc-static DesktopUsb))
 
 (defn bluetooth-usb [] (-> (ptr DesktopUsb))
   (primitive/alloc-static DesktopUsb))
-
-(defn keyboard-active? [] (-> bool)
-  (.running (field (desktop-usb) keyboard)))
-
-(defn mouse-active? [] (-> bool)
-  (.running (field (desktop-usb) mouse)))
-
-(defn queue-input! [(rings (ptr Rings)) (device (ptr DesktopDevice)) (size u32)]
-  (-> void)
-  (set! (.pending device)
-        (submit-tracked-data! rings
-                              (.slot device)
-                              (field device endpoint)
-                              (.bytes device)
-                              size))
-  (when (= (.pending device) 0) (set! (.running device) false)))
-
-(defn adopt-device! [(slot u32)
-                     (endpoint TransferEndpoint)
-                     (bytes u64)
-                     (protocol u32)] (-> bool)
-  (let [state (desktop-usb)
-        device (if (= protocol 1) (field state keyboard) (field state mouse))]
-    (if (.running device)
-        false
-        (do
-          (set! (.endpoint device) endpoint)
-          (set! (.slot device) slot)
-          (set! (.bytes device) bytes)
-          (set! (.running device) true)
-          true))))
 
 (defn own-controller! [(state (ptr DesktopUsb)) (rings (ptr Rings))
                        (base u64) (op u64) (dma u64)] (-> void)
@@ -91,87 +46,17 @@
   (set! (.dma state) dma)
   (set! (.owned state) true))
 
-(defn start-input-transfers! [(rings (ptr Rings)) (base u64) (op u64) (dma u64)] (-> void)
-  (own-controller! (desktop-usb) rings base op dma)
-  (let [state (desktop-usb)]
-    (when (keyboard-active?)
-      (queue-input! (field state rings) (field state keyboard) 8))
-    (when (mouse-active?)
-      (queue-input! (field state rings) (field state mouse) 4))))
-
-(defn pump-input! [(state (ptr DesktopUsb))] (-> void)
-  (let [rings (field state rings)
-        keys (field state keyboard)
-        mouse (field state mouse)
-        completion
-          (poll-completion-pair! rings 32 (.pending keys) (.pending mouse))]
-    (when (!= completion 0)
-      (let [pointer (!= (& completion 0x10000) 0)
-            device (if pointer mouse keys)
-            size (if pointer (: 4 u32) (: 8 u32))
-            code (>> (& completion 0xffff) 8)]
-        (set! (.pending device) 0)
-        (if (and (!= code 1) (!= code 13))
-            (set! (.running device) false)
-            (let [length (data-length rings (& completion 0xffff) size)]
-              (if pointer
-                  (set! (.mouse-report state) (>= length 3))
-                  (let [report
-                          (slice::new (cast (ptr u8) (.bytes device))
-                                      (cast i64 length))]
-                    (set! (.presses state)
-                          (keyboard/apply-boot-report! (field state keys)
-                                                       report))))
-              (when (if pointer
-                        (not (.mouse-report state))
-                        (= (.presses state) 0))
-                (queue-input! rings device size))))))))
-
-(defn poll-key! [] (-> (Option input/Event))
-  (block
-    :result
-      (let [state (desktop-usb)
-            device (field state keyboard)]
-        (when (not (.running device)) (return-from :result (None)))
-        (when (= (.presses state) 0) (pump-input! state))
-        (for [index (range 0 6)]
-          (let [mask (<< (: 1 u8) (cast u8 index))]
-            (when (!= (& (.presses state) mask) 0)
-              (let [usage
-                      (cast u8 (byte-at (.bytes device) (cast u64 (+ index 2))))
-                    modifiers (cast u8 (byte-at (.bytes device) 0))]
-                (set! (.presses state) (^ (.presses state) mask))
-                (when (= (.presses state) 0)
-                  (queue-input! (field state rings) device 8))
-                (return-from :result (Some (input/Event::Key usage modifiers)))))))
-        (None))))
-
-(defn signed-byte [(value u32)] (-> i64)
-  (if (>= value 128) (- (cast i64 value) 256) (cast i64 value)))
-
-(defn poll-mouse! [] (-> (Option input/Event))
-  (let [state (desktop-usb)
-        device (field state mouse)]
-    (when (and (.running device) (not (.mouse-report state)))
-      (pump-input! state))
-    (if (.mouse-report state)
-        (let [bytes (.bytes device)
-              event
-                (input/Event::Pointer (signed-byte (byte-at bytes 1))
-                               (signed-byte (byte-at bytes 2))
-                               (cast u8 (& (byte-at bytes 0) 7)))]
-          (set! (.mouse-report state) false)
-          (queue-input! (field state rings) device 4)
-          (Some event))
-        (None))))
-
 ; Four pages for DCBAA, command ring, event ring and segment table, followed
 ; by one page of scratchpad pointers and up to 32 scratchpad buffers.
-; Seven pages per root-port device hold contexts, transfer rings and descriptors.
-; Reserve room for a keyboard, mouse, and the Bluetooth USB adapter.
-(const PAGES 59)
+; Seven pages hold the contexts, transfer rings and descriptors of a probed
+; device or the Bluetooth USB adapter, and the last page its firmware stream.
+; Wired input devices and hubs allocate their own pages in usb-input.
+(const PAGES 45)
 
-(const BLUETOOTH-STREAM-OFFSET (: 237568 u64))
+(const BLUETOOTH-STREAM-OFFSET (: 180224 u64))
+
+; One slot for each usb-input node, and one for the Bluetooth adapter.
+(const SLOT-LIMIT (: 16 u32))
 
 (const SCRATCHPAD-LIMIT 32)
 
@@ -208,7 +93,7 @@
                       (doorbells u32) (runtime u32)] (-> bool)
   (let [ports (cast u64 (>> limits 24))
         slots (& limits 255)
-        used-slots (if (> slots 3) (: 3 u32) slots)]
+        used-slots (if (> slots SLOT-LIMIT) SLOT-LIMIT slots)]
     (and (>= caplength 0x20) (> ports 0) (> used-slots 0)
          (controller-span? base bytes (cast u64 caplength) (+ 0x400 (* ports 16)))
          (controller-span? base bytes (cast u64 (& doorbells 0xfffffffc))
@@ -285,88 +170,6 @@
     (for [i (range 0 (* PAGES 512))]
       (primitive/volatile-store! (index start i) (: 0 u64)))))
 
-(defn request-descriptor! [(rings (ptr Rings))
-                           (slot u32)
-                           (control (ptr ControlRing))
-                           (bytes u64)
-                           (kind u32)
-                           (size u32)] (-> bool)
-  (control-transfer! rings
-                     slot
-                     control
-                     (| (<< (cast u64 size) 48)
-                        (| (<< (cast u64 kind) 24) 0x0680))
-                     bytes))
-
-(defn configuration-valid? [(bytes u64) (size u64)] (-> bool)
-  (block
-    :result
-      (let [(mut offset) (: 0 u64)]
-        (while (< offset size)
-          (let [length (cast u64 (byte-at bytes offset))]
-            (when (or (< length 2) (> (+ offset length) size))
-              (return-from :result false))
-            (set! offset (+ offset length))))
-        true)))
-
-(defn select-configuration! [(rings (ptr Rings))
-                             (slot u32)
-                             (control (ptr ControlRing))
-                             (configuration u32)] (-> bool)
-  (control-transfer! rings
-                     slot
-                     control
-                     (| (<< (cast u64 configuration) 16) 0x0900)
-                     0))
-
-(defstruct DeviceContext
-  [(input u64) (output u64) (stride u64) (speed u32) (data-rings u64)])
-
-(defn endpoint-interval [(speed u32) (interval u32)] (-> u32)
-  (if (>= speed 3)
-      (- interval 1)
-      (let [(mut frames) interval
-            (mut exponent) (: 3 u32)]
-        (while (> frames 1)
-          (set! frames (>> frames 1))
-          (set! exponent (+ exponent 1)))
-        exponent)))
-
-(defn install-endpoint! [(context DeviceContext) (descriptor u64) (ring u64)]
-  (-> u32)
-  (let [address (byte-at descriptor 2)
-        number (& address 15)
-        input? (!= (& address 0x80) 0)
-        transfer (& (byte-at descriptor 3) 3)
-        interval (byte-at descriptor 6)
-        packet (| (byte-at descriptor 4) (<< (byte-at descriptor 5) 8))
-        size (& packet 0x7ff)
-        burst (>> packet 11)]
-    (if (or (= number 0)
-            (= size 0)
-            (> size 1024)
-            (and (!= transfer 2) (!= transfer 3))
-            (and (= transfer 2) (!= burst 0))
-            (and (= transfer 3)
-                 (or (= interval 0)
-                     (> burst 2)
-                     (and (= (.speed context) 3) (> interval 16)))))
-        0
-        (let [dci (+ (* number 2) (if input? 1 0))
-              at (+ (.input context) (* (.stride context) (cast u64 (+ dci 1))))
-              endpoint-type (+ transfer (if input? 4 0))
-              periodic
-                (if (= transfer 3)
-                    (<< (endpoint-interval (.speed context) interval) 16)
-                    (: 0 u32))
-              payload (if (= transfer 3) (* size (+ burst 1)) (: 0 u32))]
-          (write32! at periodic)
-          (write32! (+ at 4)
-                    (| (<< size 16) (| (<< burst 8) (| (<< endpoint-type 3) 6))))
-          (write64! (+ at 8) (| ring 1))
-          (write32! (+ at 16) (| size (<< payload 16)))
-          dci))))
-
 (defn check-control-ring! [(rings (ptr Rings))
                            (slot u32)
                            (control (ptr ControlRing))
@@ -386,9 +189,6 @@
                                  (bytes u64)
                                  (size u32)
                                  (wireless bool)
-                                 (boot-only bool)
-                                 (interface-number (ptr u32))
-                                 (boot-protocol (ptr u32))
                                  (interrupt (ptr TransferEndpoint))
                                  (acl-in (ptr TransferEndpoint))
                                  (acl-out (ptr TransferEndpoint))] (-> bool)
@@ -416,16 +216,7 @@
                                    (and (= (byte-at descriptor 5) 0xe0)
                                         (= (byte-at descriptor 6) 1)
                                         (= (byte-at descriptor 7) 1))
-                                   (and (= (byte-at descriptor 5) 3)
-                                        (or (not boot-only)
-                                            (and (= (byte-at descriptor 6) 1)
-                                                 (or (= (byte-at descriptor 7)
-                                                        1)
-                                                     (= (byte-at descriptor 7)
-                                                        2))))))))
-                    (when selected
-                      (store! interface-number (byte-at descriptor 2))
-                      (store! boot-protocol (byte-at descriptor 7)))
+                                   (= (byte-at descriptor 5) 3))))
                     (when selected (set! found-interface true)))
                 (and selected (= kind 5) (>= length 7))
                   (do
@@ -503,8 +294,6 @@
                 :size 0
                 :next 0
                 :cycle 1)
-            (mut interface-number) (: 0 u32)
-            (mut boot-protocol) (: 0 u32)
             (mut interrupt) empty
             (mut acl-in) empty
             (mut acl-out) empty]
@@ -515,31 +304,12 @@
                                                    bytes
                                                    size
                                                    require-bluetooth
-                                                   (= keyboard-mode 2)
-                                                   (mut interface-number)
-                                                   (mut boot-protocol)
                                                    (mut interrupt)
                                                    (mut acl-in)
                                                    (mut acl-out))))
           (return-from :result "xHCI Configure Endpoint failed"))
         (when (not (select-configuration! rings slot ring value))
           (return-from :result "xHCI SET_CONFIGURATION failed"))
-        (when (= keyboard-mode 2)
-          (when (or (= (.ring interrupt) 0)
-                    (< (.size interrupt) (if (= boot-protocol 1) 8 3))
-                    ; HID SET_PROTOCOL, boot protocol, addressed to the interface.
-                    (not (control-transfer! rings
-                                            slot
-                                            ring
-                                            (| 0x0b21
-                                               (<< (cast u64 interface-number)
-                                                   32))
-                                            0)))
-            (return-from :result "USB boot keyboard unavailable"))
-          (if (and (or (= boot-protocol 1) (= boot-protocol 2))
-                   (adopt-device! slot interrupt bytes boot-protocol))
-              (return-from :result "USB boot input ready")
-              (return-from :result "USB boot input already present")))
         (when (and (not require-bluetooth)
                    (not (check-control-ring! rings slot ring bytes)))
           (return-from :result "xHCI control ring wrap test failed"))
@@ -704,16 +474,6 @@
                               keyboard-mode
                               peer (+ dma BLUETOOTH-STREAM-OFFSET)))))))
 
-(defn assigned-root-port? [(dma u64) (op u64) (port u32)] (-> bool)
-  (block :result
-    (let [slots (& (read32 (+ op 0x38)) 0xff)
-          dcbaa (cast (ptr u64) dma)]
-      (for [i (range 1 (+ (cast i64 slots) 1))]
-        (let [context (primitive/volatile-load u64 (index dcbaa i))]
-          (when (and (!= context 0) (= (& (>> (read32 (+ context 4)) 16) 255) port))
-            (return-from :result true)))))
-    false))
-
 (defn retry-bluetooth-port? [(status (slice u8))] (-> bool)
   (or (= status "Unexpected USB vendor or product ID")
       (= status "xHCI root port has no device")
@@ -753,47 +513,6 @@
             (store! slot (: 0 u32)))))
       status)))
 
-(defn start-root-input! [(rings (ptr Rings)) (base u64) (op u64) (dma u64)]
-  (-> (slice u8))
-  (block
-    :result
-      (let [maximum (>> (read32 (+ base 4)) 24)
-            slots (& (read32 (+ base 4)) 0xff)
-            (mut adopted) (: 0 u64)]
-        (for [i (range 0 (cast i64 maximum))]
-          (when (or (>= adopted (cast u64 slots)) (= adopted 2)) (break))
-          (let [port (+ (cast u32 i) 1)
-                portsc (+ op 0x400 (* (cast u64 i) 16))]
-            (when (!= (& (read32 portsc) 1) 0)
-              (let [workspace (+ dma (* adopted 28672))
-                    start (cast (ptr u64) (+ workspace INPUT-CONTEXT-OFFSET))
-                    (mut slot) (: 0 u32)]
-                (for [word (range 0 (* 7 512))]
-                  (primitive/volatile-store! (index start word) (: 0 u64)))
-                (if (= (describe-device! rings
-                                         base
-                                         op
-                                         dma
-                                         port
-                                         0
-                                         2
-                                         0
-                                         workspace
-                                         (mut slot))
-                       "USB boot input ready")
-                    (set! adopted (+ adopted 1))
-                    (when (!= slot 0)
-                      (when (!= (>> (command! rings 0 (| (<< slot 24) 0x2800))
-                                    8)
-                                1)
-                        (set! (.running (field (desktop-usb) keyboard)) false)
-                        (set! (.running (field (desktop-usb) mouse)) false)
-                        (return-from :result "xHCI Disable Slot failed"))
-                      (write64! (+ dma (* (cast u64 slot) 8)) 0)))))))
-        (if (> adopted 0)
-            (do (start-input-transfers! rings base op dma) "USB boot input ready")
-            "USB boot input unavailable"))))
-
 (defn start! [(state (ptr DesktopUsb)) (base u64)
               (dma u64)
               (scratchpads u32)
@@ -831,7 +550,7 @@
       (write-register64! (+ op 0x18) (| command 1))
       (write32! (+ op 0x38)
                 (let [max-slots (& (read32 (+ base 4)) 0xff)]
-                  (if (> max-slots 3) 3 max-slots)))
+                  (if (> max-slots SLOT-LIMIT) SLOT-LIMIT max-slots)))
       (write64! segments event)
       (write32! (+ segments 8) TRB-COUNT)
       (write32! (+ interrupter 8) 1)
@@ -861,7 +580,7 @@
                 :command-cycle 1
                 :event-cycle 1
                 :last-residual 0
-                :tracked (zeroed (array TransferCompletion 4)))
+                :tracked (zeroed (array TransferCompletion TRACKED-TRANSFERS)))
             result
               (if (check-command-ring! (mut rings)
                                        (if (and (= expected-usb-id 0)
@@ -869,7 +588,13 @@
                                            260
                                            1))
                   (if (= keyboard-mode 2)
-                      (start-root-input! (mut rings) base op dma)
+                      (do
+                        (own-controller! state (mut rings) base op dma)
+                        (if (wired/start! (field state rings) base op dma)
+                            "USB boot input ready"
+                            (do
+                              (set! (.owned state) false)
+                              "USB boot input unavailable")))
                       (let [(mut slot) (: 0 u32)
                             result (if (and (!= root-port 0) (!= expected-usb-id 0))
                                        (describe-bluetooth! (mut rings) base op dma root-port
@@ -929,16 +654,20 @@
             (release-bluetooth-slot! state (.bluetooth-slot state)))
           (return-from :result result)))
       (let [dma (.dma state)
-            workspace (+ dma 57344)
             (mut slot) (: 0 u32)]
         (let [result (describe-bluetooth! (field state rings) base (.op state) dma
-                                          root-port usb-id peer workspace (mut slot))]
+                                          root-port usb-id peer dma (mut slot))]
           (when (!= slot 0)
             (set! (.bluetooth-slot state) slot)
             (when (and (not (btusb/transport-active?))
                        (not (release-bluetooth-slot! state slot)))
               (return-from :result "xHCI Bluetooth slot cleanup failed")))
           result)))))
+
+; Follow hub and root-port changes. This may issue controller commands, so
+; call it only where no other USB or GPU operation is waiting.
+(defn service-ports! [] (-> bool)
+  (wired/service!))
 
 (defn map-controller! [(base u64) (bytes u64)] (-> u64)
   (block :result

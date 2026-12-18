@@ -1,0 +1,101 @@
+(module usb-device)
+(import "coil.primitive" :as primitive)
+(import "xhci-transfer" :use *)
+
+; Descriptor and endpoint-context operations shared by every USB 1.x/2.x
+; device on an xHCI controller.
+(export request-descriptor! configuration-valid? select-configuration!
+        DeviceContext install-endpoint! assigned-root-port?)
+
+(defn request-descriptor! [(rings (ptr Rings))
+                           (slot u32)
+                           (control (ptr ControlRing))
+                           (bytes u64)
+                           (kind u32)
+                           (size u32)] (-> bool)
+  (control-transfer! rings
+                     slot
+                     control
+                     (| (<< (cast u64 size) 48)
+                        (<< (cast u64 kind) 24)
+                        0x0680)
+                     bytes))
+
+(defn configuration-valid? [(bytes u64) (size u64)] (-> bool)
+  (block
+    :result
+      (let [(mut offset) (: 0 u64)]
+        (while (< offset size)
+          (let [length (cast u64 (byte-at bytes offset))]
+            (when (or (< length 2) (> (+ offset length) size))
+              (return-from :result false))
+            (set! offset (+ offset length))))
+        true)))
+
+(defn select-configuration! [(rings (ptr Rings))
+                             (slot u32)
+                             (control (ptr ControlRing))
+                             (configuration u32)] (-> bool)
+  (control-transfer! rings
+                     slot
+                     control
+                     (| (<< (cast u64 configuration) 16) 0x0900)
+                     0))
+
+(defstruct DeviceContext
+  [(input u64) (output u64) (stride u64) (speed u32) (data-rings u64)])
+
+(defn endpoint-interval [(speed u32) (interval u32)] (-> u32)
+  (if (>= speed 3)
+      (- interval 1)
+      (let [(mut frames) interval
+            (mut exponent) (: 3 u32)]
+        (while (> frames 1)
+          (set! frames (>> frames 1))
+          (set! exponent (+ exponent 1)))
+        exponent)))
+
+(defn install-endpoint! [(context DeviceContext) (descriptor u64) (ring u64)]
+  (-> u32)
+  (let [address (byte-at descriptor 2)
+        number (& address 15)
+        input? (!= (& address 0x80) 0)
+        transfer (& (byte-at descriptor 3) 3)
+        interval (byte-at descriptor 6)
+        packet (| (byte-at descriptor 4) (<< (byte-at descriptor 5) 8))
+        size (& packet 0x7ff)
+        burst (>> packet 11)]
+    (if (or (= number 0)
+            (= size 0)
+            (> size 1024)
+            (and (!= transfer 2) (!= transfer 3))
+            (and (= transfer 2) (!= burst 0))
+            (and (= transfer 3)
+                 (or (= interval 0)
+                     (> burst 2)
+                     (and (= (.speed context) 3) (> interval 16)))))
+        0
+        (let [dci (+ (* number 2) (if input? 1 0))
+              at (+ (.input context) (* (.stride context) (cast u64 (+ dci 1))))
+              endpoint-type (+ transfer (if input? 4 0))
+              periodic
+                (if (= transfer 3)
+                    (<< (endpoint-interval (.speed context) interval) 16)
+                    (: 0 u32))
+              payload (if (= transfer 3) (* size (+ burst 1)) (: 0 u32))]
+          (write32! at periodic)
+          (write32! (+ at 4)
+                    (| (<< size 16) (<< burst 8) (<< endpoint-type 3) 6))
+          (write64! (+ at 8) (| ring 1))
+          (write32! (+ at 16) (| size (<< payload 16)))
+          dci))))
+
+(defn assigned-root-port? [(dma u64) (op u64) (port u32)] (-> bool)
+  (block :result
+    (let [slots (& (read32 (+ op 0x38)) 0xff)
+          dcbaa (cast (ptr u64) dma)]
+      (for [i (range 1 (+ (cast i64 slots) 1))]
+        (let [context (primitive/volatile-load u64 (index dcbaa i))]
+          (when (and (!= context 0) (= (& (>> (read32 (+ context 4)) 16) 255) port))
+            (return-from :result true)))))
+    false))

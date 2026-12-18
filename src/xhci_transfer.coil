@@ -3,6 +3,7 @@
 (import "clock" :as clock)
 
 (export TRB-COUNT
+        TRACKED-TRANSFERS
         COMMAND-RING-USABLE
         Rings
         ControlRing
@@ -18,6 +19,7 @@
         command!
         check-command-ring!
         control-transfer!
+        restart-endpoint!
         transfer-data!
         transfer-data-until!
         submit-data!
@@ -55,7 +57,8 @@
 (defn wait-bits! [(register u64) (mask u32) (expected u32) (ms u64)] (-> bool)
   (wait-until! register mask expected (clock/deadline ms)))
 
-(const TRACKED-TRANSFERS 4)
+; Two pipes for each wired device, and the Bluetooth event and ACL transfers.
+(const TRACKED-TRANSFERS 34)
 
 (defstruct TransferCompletion [(source u64) (result u32) (residual u32)])
 
@@ -69,7 +72,7 @@
    (command-cycle u32)
    (event-cycle u32)
    (last-residual u32)
-   (tracked (array TransferCompletion 4))])
+   (tracked (array TransferCompletion TRACKED-TRANSFERS))])
 
 (defn trb! [(at u64) (parameter u64) (status u32) (control u32)] (-> void)
   (write64! at parameter)
@@ -227,6 +230,18 @@
 
 (defstruct TransferEndpoint
   [(ring u64) (dci u32) (size u32) (next u64) (cycle u32)])
+
+; A transfer error halts its endpoint. Reset it, then continue at the next
+; unused TRB. The endpoint must have no other transfer outstanding.
+(defn restart-endpoint! [(rings (ptr Rings)) (slot u32) (dci u32)
+                         (ring u64) (next u64) (cycle u32)] (-> bool)
+  (let [target (| (<< slot 24) (<< dci 16))]
+    (and (= (>> (command! rings 0 (| target 0x3800)) 8) 1)
+         (= (>> (command! rings
+                          (| (+ ring (* next 16)) (cast u64 cycle))
+                          (| target 0x4000))
+                8)
+            1))))
 
 (defn submit-data! [(rings (ptr Rings))
                     (slot u32)
