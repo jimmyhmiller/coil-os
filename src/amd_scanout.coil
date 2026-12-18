@@ -10,7 +10,10 @@
 (import "amd-psp-device" :as psp-device)
 (import "physical-mapping" :as mapping)
 
-(export start! retains-window?)
+(export start! retains-window? running? surface-address layer-memory layer-bytes show! poll! stop!)
+
+; GPU memory for window contents, beyond one screen-sized background.
+(const WINDOW-BYTES (: 0x1000000 u64))
 
 ; Show one of two framebuffers, changing between them at vertical blank.
 ; UEFI has already set the mode, so only the surface address is written.
@@ -38,6 +41,8 @@
    (pipe u64)
    (hdp hub/HdpRegisters)
    (surfaces (array u64 2))
+   (layers u64)
+   (layer-bytes u64)
    (requested u64)  ; 0 until the first swap
    (deadline u64)])
 
@@ -45,7 +50,17 @@
   (primitive/alloc-static Scanout))
 
 (defn retains-window? [(address u64)] (-> bool)
-  (and (.active (state)) (= address (cast u64 (.window (state))))))
+  (and (!= address 0) (= address (cast u64 (.window (state))))))
+
+(defn running? [] (-> bool)
+  (.active (state)))
+
+(defn surface-address [(n i64)] (-> u64)
+  (load (surface (state) n)))
+
+(defn layer-memory [] (-> u64) (.layers (state)))
+
+(defn layer-bytes [] (-> u64) (.layer-bytes (state)))
 
 (defn read [(window (ptr u32)) (register u64)] (-> u32)
   (primitive/volatile-load u32 (index window (cast i64 register))))
@@ -71,6 +86,7 @@
 (defn stop! [(reason (slice u8))] (-> void)
   (let [scanout (state)]
     (request! scanout (load (surface scanout 0)))
+    (set! (.active scanout) false)
     (debug/note! reason)))
 
 (defn show! :cc (cc/NativeCc::C) [(buffer u32)] (-> bool)
@@ -115,7 +131,8 @@
               (scratch psp-device/Scratch) (scratch-size u64)] (-> (slice u8))
   (block :result
     (let [scanout (state)]
-      (when (.active scanout) (return-from :result "Display swap already running"))
+      (when (!= (cast u64 (.window scanout)) 0)
+        (return-from :result "Display swap already set up"))
       (let [ip (match (discovery/find-ip table 0 271 0)
                  (None [] (return-from :result "Display swap unavailable: no display controller"))
                  (Some [ip] ip))
@@ -132,7 +149,8 @@
                    (Some [pipe] pipe))
             bytes (& (+ (cast u64 (* (display/scanout-stride) (display/height) 4)) 4095)
                      0xfffffffffffff000)
-            second (match (psp-device/reserve-display-vram! aperture front reserved scratch scratch-size bytes)
+            second (match (psp-device/reserve-display-vram! aperture front reserved scratch scratch-size
+                                                                   (+ (* bytes 2) WINDOW-BYTES))
                      (None [] (return-from :result "Display swap unavailable: no room for a second framebuffer"))
                      (Some [buffer] buffer))
             low (<< (cast u64 (& (read window (+ base FB-BASE)) 0xffffff)) 24)
@@ -151,6 +169,8 @@
         (set! (.hdp scanout) hdp)
         (store! (surface scanout 0) address)
         (store! (surface scanout 1) (.gpu second))
+        (set! (.layers scanout) (+ (.gpu second) bytes))
+        (set! (.layer-bytes scanout) (+ bytes WINDOW-BYTES))
         (set! (.requested scanout) 0)
         (write! window (+ pipe FLIP-CONTROL)
                 (& (read window (+ pipe FLIP-CONTROL)) (^ FLIP-IMMEDIATE 0xffffffff)))

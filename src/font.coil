@@ -1,0 +1,99 @@
+(module font)
+(import "coil.primitive" :as primitive)
+
+(export glyph write-table! GLYPHS)
+
+(const GLYPHS 128)
+
+; Five columns, seven rows. Each value contains seven 5-bit rows.
+(defn glyph [(character u8)] (-> u64)
+  (case character
+    65 0x3a31fc631  ; A
+    66 0x7a31f463e  ; B
+    67 0x3a308422e  ; C
+    68 0x7a318c63e  ; D
+    69 0x7e10f421f  ; E
+    70 0x7e10f4210  ; F
+    71 0x3a30bc62f  ; G
+    72 0x4631fc631  ; H
+    73 0x38842108e  ; I
+    74 0x1c4214a4c  ; J
+    75 0x4654c5251  ; K
+    76 0x42108421f  ; L
+    77 0x4775ac631  ; M
+    78 0x4739ace71  ; N
+    79 0x3a318c62e  ; O
+    80 0x7a31f4210  ; P
+    81 0x3a318d64d  ; Q
+    82 0x7a31f5251  ; R
+    83 0x3e107043e  ; S
+    84 0x7c8421084  ; T
+    85 0x46318c62e  ; U
+    86 0x46318c544  ; V
+    87 0x4631ad771  ; W
+    88 0x462a22a31  ; X
+    89 0x462a21084  ; Y
+    90 0x7c222221f  ; Z
+    48 0x3a33ae62e  ; 0
+    49 0x11842108e  ; 1
+    50 0x3a211111f  ; 2
+    51 0x7c440862e  ; 3
+    52 0x08ca97c42  ; 4
+    53 0x7e1e0862e  ; 5
+    54 0x1910f462e  ; 6
+    55 0x7c2222108  ; 7
+    56 0x3a317462e  ; 8
+    57 0x3a317844c  ; 9
+    45 0x0000f8000  ; -
+    46 0x00000018c  ; .
+    44 0x000000188  ; ,
+    58 0x018c03180  ; :
+    47 0x042222210  ; /
+    63 0x3a2221004  ; ?
+    33 0x108421004  ; !
+    64 0x3a37ade0e  ; @
+    35 0x295f57d4a  ; #
+    36 0x11f4717c4  ; $
+    37 0x672222273  ; %
+    94 0x115100000  ; ^
+    38 0x32544564d  ; &
+    42 0x02aefbaa0  ; *
+    40 0x088842082  ; (
+    41 0x208210888  ; )
+    95 0x00000001f  ; _
+    43 0x0084f9080  ; +
+    61 0x001f07c00  ; =
+    60 0x044441041  ; <
+    62 0x410411110  ; >
+    97 0x000e0be2f  ; a
+    98 0x4216cc63e  ; b
+    99 0x000e8422e  ; c
+    100 0x042d9c62f  ; d
+    101 0x000e8fe0e  ; e
+    102 0x1928e2108  ; f
+    103 0x01f18bc2e  ; g
+    104 0x4216cc631  ; h
+    105 0x100c2108e  ; i
+    106 0x080610a4c  ; j
+    107 0x4212a6292  ; k
+    108 0x30842108e  ; l
+    109 0x001aad6b5  ; m
+    110 0x0016cc631  ; n
+    111 0x000e8c62e  ; o
+    112 0x001e8fa10  ; p
+    113 0x000f8bc21  ; q
+    114 0x0016cc210  ; r
+    115 0x000f8383e  ; s
+    116 0x211c42126  ; t
+    117 0x00118c66d  ; u
+    118 0x00118c544  ; v
+    119 0x00118d6aa  ; w
+    120 0x001151151  ; x
+    121 0x00118bc2e  ; y
+    122 0x001f1111f  ; z
+    0))
+
+; The GPU reads glyphs from memory, indexed by character.
+(defn write-table! [(table (ptr u64))] (-> void)
+  (for [i (range 0 GLYPHS)]
+    (primitive/volatile-store! (index table i) (glyph (cast u8 i)))))

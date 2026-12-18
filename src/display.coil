@@ -31,6 +31,9 @@
         SWAP-DONE
         SWAP-FAILED
         enable-swap!
+        take-hidden-buffer!
+        use-front-buffer!
+        blue-first?
         frame-ready?
         update-time
         append-text!
@@ -184,6 +187,21 @@
   (set! (.active (swap)) false)
   (set! (.known (framebuffer 0)) false))
 
+(defn use-front-buffer! [] (-> void)
+  (stop-swapping!))
+
+; Hand the swap over to another renderer, which starts with this framebuffer.
+(defn take-hidden-buffer! [] (-> i64)
+  (while (not (frame-ready?)) (do))
+  (set! (.active (swap)) false)
+  (.hidden (swap)))
+
+; Whether pixels are stored as blue, green, red and an unused byte.
+(defn blue-first? [] (-> bool)
+  (match (load (backend))
+    (Gop [surface] (= (.format (.layout surface)) 1))
+    (_ true)))
+
 ; False while the hidden framebuffer is still being shown.
 (defn frame-ready? [] (-> bool)
   (if (not (.active (swap)))
@@ -211,18 +229,19 @@
 (defn update-time [] (-> (ptr u64))
   (primitive/alloc-static u64))
 
-; One line for the log: where frames go, and how long the last one took.
-(defn describe-timing [(compose u64)] (-> (slice u8))
+; One line for the log about how long a frame took.
+(defn describe-timing [(label (slice u8)) (elapsed u64) (copied bool)] (-> (slice u8))
   (let [out (cast (ptr u8) (primitive/alloc-static (array u8 128)))
         shared (cast u64 (.pixels (framebuffer 0)))
-        kind (append-text! out 0
-               (cond (= shared 0) "Emulated display, draw "
-                     (mapping/write-combined? shared) "Framebuffer write-combining, draw "
-                     :else "Framebuffer not write-combining, draw "))
-        drawn (append-number! out kind (cast i64 compose))
-        middle (append-text! out drawn " us, copy ")
-        copied (append-number! out middle (cast i64 (load (update-time))))]
-    (slice::new out (append-text! out copied " us"))))
+        drawn (append-number! out (append-text! out 0 label) (cast i64 elapsed))
+        unit (append-text! out drawn " us")]
+    (if (or (not copied) (= shared 0))
+        (slice::new out unit)
+        (let [middle (append-text! out unit
+                       (if (mapping/write-combined? shared)
+                           ", copy to write-combining memory " ", copy to uncached memory "))
+              number (append-number! out middle (cast i64 (load (update-time))))]
+          (slice::new out (append-text! out number " us"))))))
 
 (defn scanout-stride [] (-> i64)
   (match (load (backend))

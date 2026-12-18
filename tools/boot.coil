@@ -225,9 +225,9 @@
                     (cast u32 value)
                     (fail "AMDGPU resource register is out of range"))))))))))
 
-(defn retarget-shader! [] (-> void)
+(defn retarget-shader! [(input String) (output String)] (-> void)
   (let [allocator (alloc/malloc-allocator)
-        optimized (match (fs/read-text allocator "build/gfx-cube-flat.ll")
+        optimized (match (fs/read-text allocator input)
                      (Err [error] (fail-with "Reading optimized shader IR" error))
                      (Ok [text] text))]
     (match (String::find optimized "target triple =")
@@ -239,55 +239,77 @@
             (Some [end]
               ; Keep the optimized scalar IR and let llc supply the AMDGPU layout.
               (let [body (String::sub header end (len header))]
-                (write-build-input! "build/gfx-cube-amdgpu.ll"
+                (write-build-input! output
                                     (join "target triple = \"amdgcn-amd-amdpal\"\n" body ""))))))))))
 
-(defn compile-radeon-cube [] (-> void)
+(defn getter [(symbol String) (suffix String) (body String)] (-> String)
+  (join (join "    .globl " symbol suffix)
+        (join "\n" symbol suffix)
+        (join ":\n" body "    retq\n")))
+
+; Build src/gfx_NAME_kernel.coil with the hardware entry coil_NAME from
+; tools/shaders/NAME.ll, and embed it as coil_radeon_NAME_{code,size,rsrc1}.
+(defn compile-radeon-shader [(name String)] (-> void)
   (let [allocator (alloc/malloc-allocator)
+        base (join "build/gfx-" name "")
+        entry (join "coil_" name "")
+        entry-file (join "tools/shaders/" name ".ll")
         (mut ir) (zeroed child/RunResult)
         (mut symbols) (zeroed child/RunResult)
         (mut info) (zeroed child/RunResult)
         (mut relocs) (zeroed child/RunResult)]
-    (capture! "coil" ["emit-ir" "src/gfx_cube_kernel.coil" "--target" "x86_64-unknown-none" "--release"]
+    (capture! "coil" ["emit-ir" (join "src/gfx_" name "_kernel.coil") "--target" "x86_64-unknown-none" "--release"]
               (mut ir) (* 8 1024 1024))
     (defer (child/RunResult::free allocator (mut ir)))
     ; Optimize on the source target to remove stack temporaries, then use
     ; LLVM's AMDGPU backend for the scalar Coil program and the shader ABI.
-    (let [shader (join (.stdout ir) "\n; Hardware provides the output pointer and packed yaw in three user SGPRs, followed by group X and Y.\n; GFX11 packs the work-item coordinates into v0 in ten-bit fields.\ndefine amdgpu_cs void @coil_cube(i64 inreg %pixels, i32 inreg %yaw, i32 inreg %gx, i32 inreg %gy, i32 %local) \"amdgpu-flat-work-group-size\"=\"64,64\" {\nentry:\n  %tx = and i32 %local, 1023\n  %packed_y = lshr i32 %local, 10\n  %ty = and i32 %packed_y, 1023\n  %ox = shl i32 %gx, 3\n  %oy = shl i32 %gy, 3\n  %x = add i32 %ox, %tx\n  %y = add i32 %oy, %ty\n  %row = shl i32 %y, 7\n  %at = add i32 %row, %x\n  %result = call i64 @coil_cube_pixel(i32 zeroext %x, i32 zeroext %y, i32 zeroext %yaw)\n  %color = trunc i64 %result to i32\n  %base = inttoptr i64 %pixels to ptr addrspace(1)\n  %dst = getelementptr i32, ptr addrspace(1) %base, i32 %at\n  store i32 %color, ptr addrspace(1) %dst, align 4\n  ret void\n}\n" "")]
-      (write-build-input! "build/gfx-cube-combined.ll" shader))
+    (write-build-input! (join base "-combined" ".ll")
+                        (join (.stdout ir)
+                              (match (fs/read-text allocator entry-file)
+                                (Err [error] (fail-with entry-file error))
+                                (Ok [text] text))
+                              ""))
     (execute "/opt/homebrew/opt/llvm/bin/opt"
-             ["-passes=internalize,globaldce,default<O3>" "-internalize-public-api-list=coil_cube"
-              "-S" "build/gfx-cube-combined.ll" "-o" "build/gfx-cube-flat.ll"])
-    (retarget-shader!)
+             ["-passes=internalize,globaldce,default<O3>" (join "-internalize-public-api-list=" entry "")
+              "-S" (join base "-combined" ".ll") "-o" (join base "-flat" ".ll")])
+    (retarget-shader! (join base "-flat" ".ll") (join base "-amdgpu" ".ll"))
     (execute "/opt/homebrew/opt/llvm/bin/llc"
              ["-mtriple=amdgcn-amd-amdpal" "-mcpu=gfx1151" "-O3" "-filetype=obj"
-              "build/gfx-cube-amdgpu.ll" "-o" "build/gfx-cube.o"])
-    (capture! "/opt/homebrew/opt/llvm/bin/llvm-nm" ["--defined-only" "build/gfx-cube.o"]
+              (join base "-amdgpu" ".ll") "-o" (join base ".o" "")])
+    (capture! "/opt/homebrew/opt/llvm/bin/llvm-nm" ["--defined-only" (join base ".o" "")]
               (mut symbols) 4096)
     (defer (child/RunResult::free allocator (mut symbols)))
-    (when (!= (String::trim (cast String (.stdout symbols))) "0000000000000000 T coil_cube")
-      (fail "Radeon shader must have exactly one entry at the beginning of .text"))
-    (capture! "/opt/homebrew/opt/llvm/bin/llvm-readobj" ["--relocations" "build/gfx-cube.o"]
+    (when (!= (String::trim (cast String (.stdout symbols))) (join "0000000000000000 T " entry ""))
+      (fail-with "Radeon shader must have exactly one entry at the beginning of .text" name))
+    (capture! "/opt/homebrew/opt/llvm/bin/llvm-readobj" ["--relocations" (join base ".o" "")]
               (mut relocs) 4096)
     (defer (child/RunResult::free allocator (mut relocs)))
     (match (String::find (cast String (.stdout relocs)) "Relocations [\n]")
-      (None [] (fail "Radeon shader has unresolved relocations"))
+      (None [] (fail-with "Radeon shader has unresolved relocations" name))
       (Some [_] (do)))
-    (capture! "/opt/homebrew/opt/llvm/bin/llvm-readobj" ["--notes" "build/gfx-cube.o"]
+    (capture! "/opt/homebrew/opt/llvm/bin/llvm-readobj" ["--notes" (join base ".o" "")]
               (mut info) 16384)
     (defer (child/RunResult::free allocator (mut info)))
     (match (String::find (cast String (.stdout info)) ".scratch_memory_size: 0\n")
-      (None [] (fail "Radeon shader unexpectedly requires scratch memory"))
+      (None [] (fail-with "Radeon shader unexpectedly requires scratch memory" name))
       (Some [_] (do)))
     (let [(mut resource) (shader-resource (cast String (.stdout info)))]
-      (write-build-input! "build/gfx-cube-rsrc1.bin"
+      (write-build-input! (join base "-rsrc1" ".bin")
                           (slice::new (cast (ptr u8) (mut resource)) 4)))
     (execute "/opt/homebrew/opt/llvm/bin/llvm-objcopy"
-             ["--dump-section" ".text=build/gfx-cube.bin" "build/gfx-cube.o"])
-    (write-build-input! "build/gfx-cube-coff.s" "    .text\n    .globl coil_radeon_cube_code\ncoil_radeon_cube_code:\n    leaq cube_code(%rip), %rax\n    retq\n    .globl coil_radeon_cube_size\ncoil_radeon_cube_size:\n    movl $(cube_end-cube_code), %eax\n    retq\n    .globl coil_radeon_cube_rsrc1\ncoil_radeon_cube_rsrc1:\n    movl cube_rsrc1(%rip), %eax\n    retq\n    .section .rdata,\"dr\"\n    .p2align 4\ncube_rsrc1:\n    .incbin \"build/gfx-cube-rsrc1.bin\"\n    .p2align 4\ncube_code:\n    .incbin \"build/gfx-cube.bin\"\ncube_end:\n")
+             ["--dump-section" (join ".text=" base ".bin") (join base ".o" "")])
+    (let [symbol (join "coil_radeon_" name "")]
+      (write-build-input! (join base "-coff" ".s")
+        (join (join "    .text\n"
+                    (getter symbol "_code" "    leaq shader_code(%rip), %rax\n")
+                    (getter symbol "_size" "    movl $(shader_end-shader_code), %eax\n"))
+              (getter symbol "_rsrc1" "    movl shader_rsrc1(%rip), %eax\n")
+              (join "    .section .rdata,\"dr\"\n    .p2align 4\nshader_rsrc1:\n"
+                    (join "    .incbin \"" base "-rsrc1.bin\"\n    .p2align 4\nshader_code:\n")
+                    (join "    .incbin \"" base ".bin\"\nshader_end:\n")))))
     (execute "/opt/homebrew/opt/llvm/bin/clang"
-             ["-target" "x86_64-unknown-uefi" "-c" "build/gfx-cube-coff.s"
-              "-o" "build/gfx-cube-coff.obj"])))
+             ["-target" "x86_64-unknown-uefi" "-c" (join base "-coff" ".s")
+              "-o" (join base "-coff" ".obj")])))
 
 (defn compile-p256 [] (-> void)
   (execute "/opt/homebrew/opt/llvm/bin/clang"
@@ -314,7 +336,8 @@
   (emit-ir)
   (compile-firmware firmware-path)
   (compile-gfx11-firmware gfx11-directory)
-  (compile-radeon-cube)
+  (compile-radeon-shader "cube")
+  (compile-radeon-shader "paint")
   (compile-p256)
   (compile-driver "drivers/linux/amdgpu/driver.c" "build/linux-gfx11.obj")
   (compile-driver "drivers/linux/ne2k/driver.c" "build/linux-ne2k.obj")
@@ -349,6 +372,7 @@
             "build/embedded-mt7925.obj"
             "build/embedded-gfx11.obj"
             "build/gfx-cube-coff.obj"
+            "build/gfx-paint-coff.obj"
             "build/micro-ecc.obj"
             "build/linux-gfx11.obj"
             "build/linux-ne2k.obj"

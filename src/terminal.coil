@@ -22,6 +22,8 @@
 (import "clock" :as clock)
 (import "desktop" :as desktop)
 (import "display" :as display)
+(import "canvas" :as canvas)
+(import "amd-compositor" :as compositor)
 (import "linux-ne2k" :as linux-ne2k)
 (import "linux-gfx11" :as gfx11)
 (import "linux-psp13" :as psp13)
@@ -436,6 +438,9 @@
                   (serial/text! (if (display/verify-swap!)
                                     "Display swap frames verified\n"
                                     "Display swap frames failed\n"))
+                  (serial/text! (if (canvas/verify!)
+                                    "Drawing commands verified\n"
+                                    "Drawing commands failed\n"))
                   (serial/text! (if (mapping/verify-write-combining!)
                                     "Write-combining pages verified\n"
                                     "Write-combining pages failed\n"))
@@ -457,7 +462,7 @@
               (= command "radeon-firmware")
                 (if timed (radeon-probe! 2) (serial/text! "ACPI timer unavailable\n"))
               (= command "radeon-shader")
-                (serial/text! (if (and (native-cube/verify!) (native-gfx/verify-frame-copy!)
+                (serial/text! (if (and (native-cube/verify!) (compositor/verify!) (native-gfx/verify-frame-copy!)
                                        (native-gfx/verify-fault-message!))
                                   "Native Radeon cube shader and command fixture verified\n"
                                   "Native Radeon cube shader fixture failed\n"))

@@ -1,0 +1,27 @@
+(module gfx-paint-shader)
+
+(export CELL-WIDTH CELL-HEIGHT FILL IMAGE STAMP TEXT text-cell covers source-index)
+
+; Pixel rules shared by the Radeon kernel and the CPU renderer.
+(const FILL (: 0 u32))
+(const IMAGE (: 1 u32))
+(const STAMP (: 2 u32)) ; an image with one transparent color
+(const TEXT (: 3 u32))
+
+; A glyph is 5 by 7 dots, each two pixels square, in a 14 by 14 cell.
+(const CELL-WIDTH (: 14 u32))
+(const CELL-HEIGHT (: 14 u32))
+
+(defn text-cell :inline (Always) [(x u32)] (-> u32)
+  (/ x CELL-WIDTH))
+
+; 1 if the dot under this pixel of the cell is set.
+(defn covers :inline (Always) [(glyph u64) (x u32) (y u32)] (-> u32)
+  (let [column (>> (% x CELL-WIDTH) 1)
+        dot (+ (* (>> y 1) 5) column)]
+    (if (and (< column 5) (< y CELL-HEIGHT))
+        (cast u32 (& (>> glyph (cast u64 (- 34 dot))) 1))
+        0)))
+
+(defn source-index :inline (Always) [(x u32) (y u32) (pitch u32) (scale u32)] (-> u32)
+  (+ (* (/ y scale) pitch) (/ x scale)))

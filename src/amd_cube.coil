@@ -7,7 +7,7 @@
 (import "dma-cache" :as cache)
 (import "gfx-cube-shader" :as shader)
 
-(export yaw FRAMES-PER-TURN probe! WIDTH HEIGHT OUTPUT-BYTES shader-size render! RenderResult verify!)
+(export write-registers! release! completion-sequence draw! yaw FRAMES-PER-TURN probe! WIDTH HEIGHT OUTPUT-BYTES shader-size render! RenderResult verify!)
 
 (const FRAMES-PER-TURN shader/FRAMES-PER-TURN)
 
@@ -44,11 +44,21 @@
 
 (defn commands! [(out (ptr u32)) (capacity i64) (program u64) (pixels u64)
                  (fence u64) (resource1 u32) (sequence u32) (rotation u32) (probe bool)] (-> i64)
-  (if (or (< capacity 60)
+  (if (or (< capacity 60) (= fence 0) (>= fence 0x1000000000000) (!= (& fence 3) 0) (= sequence 0))
+      0
+      (let [drawn (dispatch! out capacity program pixels resource1 rotation probe)]
+        (if (= drawn 0) 0 (release! out drawn fence sequence)))))
+
+; Draw one frame of the loaded program, without a completion fence.
+(defn draw! [(out (ptr u32)) (capacity i64) (program u64) (pixels u64) (rotation u32)] (-> i64)
+  (dispatch! out capacity program pixels (shader-resource1) rotation false))
+
+(defn dispatch! [(out (ptr u32)) (capacity i64) (program u64) (pixels u64)
+                 (resource1 u32) (rotation u32) (probe bool)] (-> i64)
+  (if (or (< capacity 52)
           (= program 0) (>= program 0x1000000000000) (!= (& program 255) 0)
           (= pixels 0) (> pixels (- 0x1000000000000 OUTPUT-BYTES)) (!= (& pixels 3) 0)
-          (= fence 0) (>= fence 0x1000000000000) (!= (& fence 3) 0)
-          (= resource1 0) (= sequence 0))
+          (= resource1 0))
       0
       (let [code-shifted (>> program 8)
             code-lo (cast u32 code-shifted)
@@ -76,7 +86,7 @@
             h (write-registers! out g 0x2e40 user-data)
             dispatch (: [(packet3 0x15 3 true) (if probe 1 16) (if probe 1 12) 1 0x8005] (slice u32))]
         (for [i (range 0 (len dispatch))] (store! (index out (+ h i)) (get dispatch i)))
-        (release! out (+ h (len dispatch)) fence sequence))))
+        (+ h (len dispatch)))))
 
 
 (defn identical! [(pixels (ptr u32)) (rotation u32)] (-> bool)

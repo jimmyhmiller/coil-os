@@ -2,6 +2,7 @@
 (import "coil.primitive" :as primitive)
 (import "clock" :as clock)
 (import "amd-wait" :as amd-wait)
+(import "amd-compositor" :as compositor)
 (import "amd-cp-gfx" :as cp)
 (import "amd-cube" :as cube)
 (import "amd-gart" :as gart)
@@ -31,7 +32,7 @@
 (defstruct CubeQueue [(available bool) (paused bool) (phase u32) (next-frame u64) (completed-turn bool) (registers cp/Registers) (packets pm4/Ring)
                       (memory-hub hub/Registers) (graphics-hub hub/Registers)
                       (program-cpu u64) (program-gpu u64) (frame-cpu u64) (frame-gpu u64)
-                      (fence-cpu u64) (fence-gpu u64)])
+                      (fence-cpu u64) (fence-gpu u64) (drawing-cpu u64) (drawing-gpu u64)])
 
 (defn cube-queue [] (-> (ptr CubeQueue))
   (primitive/alloc-static CubeQueue))
@@ -86,6 +87,28 @@
   (let [queue (cube-queue)]
     (and (.available queue) (not (.paused queue)) (clock/expired? (.next-frame queue)))))
 
+; Let the GPU draw the whole desktop, not only the cube.
+(defn start-drawing! [] (-> (slice u8))
+  (let [queue (cube-queue)]
+    (compositor/start!
+      (compositor/Queue :ring (field queue packets)
+                        :memory-cpu (.drawing-cpu queue) :memory-gpu (.drawing-gpu queue)
+                        :cube-program (.program-gpu queue)
+                        :frame-cpu (.frame-cpu queue) :frame-gpu (.frame-gpu queue)
+                        :fence-cpu (.fence-cpu queue) :fence-gpu (.fence-gpu queue)))))
+
+; The cube becomes part of the next desktop frame.
+(defn advance-cube! [] (-> void)
+  (let [queue (cube-queue)
+        phase (% (+ (.phase queue) 1) cube/FRAMES-PER-TURN)]
+    (compositor/advance-cube! (cube/yaw phase))
+    (set! (.phase queue) phase)
+    (set! (.next-frame queue) (clock/deadline 40))
+    (when (and (= phase 0) (not (.completed-turn queue)))
+      (set! (.completed-turn queue) true)
+      (debug/note! "Radeon cube completed a full turn")
+      (note-duration! "GPU frame took " (compositor/frame-duration)))))
+
 (defn note-duration! [(label (slice u8)) (elapsed u64)] (-> void)
   (let [out (cast (ptr u8) (primitive/alloc-static (array u8 64)))
         number (display/append-text! out 0 label)
@@ -95,8 +118,10 @@
 (defn redraw! [] (-> (slice u8))
   (let [queue (cube-queue)
         registers (.registers queue)]
-    (if (not (.available queue))
-        "Radeon redraw is unavailable"
+    (cond
+      (not (.available queue)) "Radeon redraw is unavailable"
+      (compositor/active?) (do (advance-cube!) "")
+      :else
         (let [phase (% (+ (.phase queue) 1) cube/FRAMES-PER-TURN)
               start (clock/microseconds)
               packets (field queue packets)
@@ -351,7 +376,8 @@
                          :memory-hub memory-hub :graphics-hub graphics-hub
                          :program-cpu (+ cpu offset 8192) :program-gpu (+ gpu offset 8192)
                          :frame-cpu (+ cpu frame) :frame-gpu (+ gpu frame)
-                         :fence-cpu (+ backing FENCE-OFFSET) :fence-gpu (+ gpu offset FENCE-OFFSET))))
+                         :fence-cpu (+ backing FENCE-OFFSET) :fence-gpu (+ gpu offset FENCE-OFFSET)
+                         :drawing-cpu (+ cpu frame cube/OUTPUT-BYTES) :drawing-gpu (+ gpu frame cube/OUTPUT-BYTES))))
           status)))))
 
 (defn wake! [(window u64) (bytes u64)] (-> (slice u8))
@@ -435,13 +461,14 @@
                           (None [] (return-from :result "Native Radeon GART address space unavailable"))
                           (Some [r] r))
               bytes (+ GFX-RING-BYTES 8192 mes/WORK-BYTES 4096
-                        (if render (+ 4096 cube/OUTPUT-BYTES) 0))
+                        (if render (+ 4096 cube/OUTPUT-BYTES compositor/MEMORY-BYTES) 0))
               memory (match (psp-device/memory-window aperture front reserved-size (+ (.table-bytes placement) 4096))
                        (None [] (return-from :result "Native Radeon writable VRAM unavailable"))
                        (Some [r] r))]
           (let [status (initialize-and-test! mmio words cp mmhub gfxhub hdp table doorbells aperture placement memory bytes scratch render)]
             (when render
               (debug/note! (scanout/start! mmio words table hdp aperture bar bar-size front reserved-size
-                                           memory (+ (.table-bytes placement) 4096))))
+                                           memory (+ (.table-bytes placement) 4096)))
+              (when (.available (cube-queue)) (debug/note! (start-drawing!))))
             (psp-device/release-window! memory)
             status))))))

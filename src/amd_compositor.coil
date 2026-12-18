@@ -1,0 +1,268 @@
+(module amd-compositor)
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "amd-cube" :as cube)
+(import "amd-pm4" :as pm4)
+(import "amd-scanout" :as scanout)
+(import "bluetooth-debug" :as debug)
+(import "canvas" :as canvas)
+(import "clock" :as clock)
+(import "display" :as display)
+(import "dma-cache" :as cache)
+
+(export MEMORY-BYTES Queue verify-drawing! start! active? advance-cube! frame-duration verify!)
+
+; Runs recorded drawing commands on the Radeon's compute queue, then shows the
+; frame at vertical blank. The CPU never waits for either.
+
+(extern shader-code :cc (cc/NativeCc::C) :as "coil_radeon_paint_code" [] (-> (ptr u8)))
+(extern shader-size :cc (cc/NativeCc::C) :as "coil_radeon_paint_size" [] (-> u32))
+(extern shader-resource1 :cc (cc/NativeCc::C) :as "coil_radeon_paint_rsrc1" [] (-> u32))
+
+(const PROGRAM-BYTES (: 4096 u64))
+; The program, then the command list.
+(const MEMORY-BYTES (& (+ PROGRAM-BYTES canvas/MEMORY-BYTES 4095) 0xfffffffffffff000))
+(const PACKET-WORDS 6000)
+(const TIMEOUT-MS (: 500 u64))
+
+; System memory the GPU can reach, as the CPU and the GPU see it.
+(defstruct Queue
+  [(ring (ptr pm4/Ring))
+   (memory-cpu u64) (memory-gpu u64)
+   (cube-program u64) (frame-cpu u64) (frame-gpu u64)
+   (fence-cpu u64) (fence-gpu u64)])
+
+(defsum Stage (Idle) (Drawing) (Showing))
+
+(defstruct Compositor
+  [(active bool) (queue Queue) (stage Stage) (hidden u32)
+   (start u64) (sequence u32) (began u64) (deadline u64) (duration u64)
+   (cube-due bool) (rotation u32)])
+
+(defn state [] (-> (ptr Compositor))
+  (primitive/alloc-static Compositor))
+
+(defn active? [] (-> bool)
+  (and (.active (state)) (canvas/accelerated?)))
+
+; Microseconds from submitting the last finished frame to seeing it finish.
+(defn frame-duration [] (-> u64)
+  (.duration (state)))
+
+(defn append! [(out (ptr u32)) (at i64) (words (slice u32))] (-> i64)
+  (for [i (range 0 (len words))] (store! (index out (+ at i)) (get words i)))
+  (+ at (len words)))
+
+; Wait for earlier dispatches, then drop cached copies of what they wrote.
+(defn barrier! [(out (ptr u32)) (at i64)] (-> i64)
+  (append! out at (: [0xc0004600 0x407
+                      0xc0065800 0 0xffffffff 0xffffff 0 0 10 0xc3b1]
+                     (slice u32))))
+
+(defn groups [(pixels u32)] (-> u32)
+  (/ (+ pixels 7) 8))
+
+; One dispatch per command, in order. Returns 0 if the packet does not fit.
+(defn commands! [(out (ptr u32)) (at i64) (capacity i64) (program u64)
+                 (list u64) (list-gpu u64) (count i64)] (-> i64)
+  (if (or (= count 0) (= program 0) (!= (& program 255) 0) (!= (& list-gpu 63) 0)
+          (> (+ at 64 (* count 19)) capacity))
+      0
+      (let [(mut end) (barrier! out at)]
+        (set! end (cube/write-registers! out end 0x2e04 (: [0 0 0 8 8 1] (slice u32))))
+        (set! end (cube/write-registers! out end 0x2e0c
+                    (: [(cast u32 (>> program 8)) (cast u32 (>> program 40))] (slice u32))))
+        ; Two user SGPRs for the command address, then group IDs X and Y.
+        (set! end (cube/write-registers! out end 0x2e12 (: [(shader-resource1) 0x984] (slice u32))))
+        (set! end (cube/write-registers! out end 0x2e15 (: [0] (slice u32))))
+        (set! end (cube/write-registers! out end 0x2e16
+                    (: [0xffffffff 0xffffffff 0 0xffffffff 0xffffffff] (slice u32))))
+        (set! end (cube/write-registers! out end 0x2e1b (: [0 0 0] (slice u32))))
+        (set! end (cube/write-registers! out end 0x2e28 (: [0] (slice u32))))
+        (for [i (range 0 count)]
+          (let [entry (index (cast (ptr canvas/Command) list) i)
+                address (+ list-gpu (* (cast u64 i) (cast u64 canvas/COMMAND-WORDS) 4))]
+            (set! end (cube/write-registers! out end 0x2e40
+                        (: [(cast u32 address) (cast u32 (>> address 32))] (slice u32))))
+            (set! end (append! out end
+                        (: [0xc0031502 (groups (.width entry)) (groups (.height entry)) 1 0x8005]
+                           (slice u32))))
+            ; Commands paint over each other, so they must run in order.
+            (set! end (barrier! out end))))
+        end)))
+
+(defn packet-memory [] (-> (ptr u32))
+  (cast (ptr u32) (primitive/alloc-static (array u32 PACKET-WORDS))))
+
+; Start the recorded commands. Does not wait for them.
+(defn launch! [(queue Queue) (count i64) (draw-cube bool) (rotation u32)] (-> bool)
+  (let [compositor (state)
+        out (packet-memory)
+        ring (.ring queue)
+        start (.producer ring)
+        sequence (cube/completion-sequence start)
+        list (+ (.memory-cpu queue) PROGRAM-BYTES)
+        before (if draw-cube
+                   (cube/draw! out PACKET-WORDS (.cube-program queue) (.frame-gpu queue) rotation)
+                   0)
+        painted (commands! out before (- PACKET-WORDS 8) (.memory-gpu queue) list
+                           (+ (.memory-gpu queue) PROGRAM-BYTES) count)]
+    (if (or (= painted 0) (and draw-cube (= before 0)))
+        false
+        (let [length (cube/release! out painted (.fence-gpu queue) sequence)]
+          (primitive/volatile-store! (cast (ptr u32) (.fence-cpu queue)) (: 0 u32))
+          (cache/synchronize! (.fence-cpu queue) 4)
+          (cache/synchronize! list (* (cast u64 count) (cast u64 canvas/COMMAND-WORDS) 4))
+          (cache/synchronize! (+ list canvas/FONT-OFFSET) (- canvas/MEMORY-BYTES canvas/FONT-OFFSET))
+          (set! (.start compositor) start)
+          (set! (.sequence compositor) sequence)
+          (set! (.began compositor) (clock/microseconds))
+          (set! (.deadline compositor) (clock/deadline TIMEOUT-MS))
+          (pm4/submit! ring (slice::new out length))))))
+
+(defn finished? [(queue Queue)] (-> bool)
+  (let [compositor (state)
+        fence (.fence-cpu queue)]
+    (cache/synchronize! fence 4)
+    (if (= (primitive/volatile-load u32 (cast (ptr u32) fence)) (.sequence compositor))
+        (do
+          (set! (.duration compositor) (- (clock/microseconds) (.began compositor)))
+          (pm4/retire-through! (.ring queue) (.start compositor))
+          true)
+        false)))
+
+(defn give-up! [(reason (slice u8))] (-> void)
+  (set! (.active (state)) false)
+  (scanout/stop! reason)
+  (display/use-front-buffer!))
+
+(defn target! :cc (cc/NativeCc::C) [] (-> u64)
+  (scanout/surface-address (cast i64 (.hidden (state)))))
+
+(defn poll! :cc (cc/NativeCc::C) [] (-> u32)
+  (let [compositor (state)]
+    (match (.stage compositor)
+      (Stage::Idle [] canvas/DONE)
+      (Stage::Drawing []
+        (cond (finished? (.queue compositor))
+                (if (scanout/show! (.hidden compositor))
+                    (do (set! (.stage compositor) (Stage::Showing)) canvas/WAITING)
+                    (do (give-up! "GPU drawing stopped: the frame could not be shown") canvas/FAILED))
+              (clock/expired? (.deadline compositor))
+                (do (give-up! "GPU drawing stopped: a frame took over 500 ms") canvas/FAILED)
+              :else canvas/WAITING))
+      (Stage::Showing []
+        (let [progress (scanout/poll!)]
+          (cond (= progress display/SWAP-WAITING) canvas/WAITING
+                (= progress display/SWAP-DONE)
+                  (do
+                    (set! (.stage compositor) (Stage::Idle))
+                    (set! (.hidden compositor) (- 1 (.hidden compositor)))
+                    canvas/DONE)
+                :else
+                  (do (give-up! "GPU drawing stopped: the display did not swap") canvas/FAILED)))))))
+
+(defn submit! :cc (cc/NativeCc::C) [(count u32)] (-> bool)
+  (let [compositor (state)]
+    (if (launch! (.queue compositor) (cast i64 count) (.cube-due compositor) (.rotation compositor))
+        (do
+          (set! (.cube-due compositor) false)
+          (set! (.stage compositor) (Stage::Drawing))
+          true)
+        (do (give-up! "GPU drawing stopped: the queue refused a frame") false))))
+
+; Draw the cube at this angle as part of the next frame.
+(defn advance-cube! [(rotation u32)] (-> void)
+  (set! (.rotation (state)) rotation)
+  (set! (.cube-due (state)) true))
+
+; Load the program, then draw the test picture on the GPU and the CPU and
+; compare every pixel. The cube's frame memory holds the GPU's picture.
+(defn verify-drawing! [(queue Queue)] (-> (slice u8))
+  (block :result
+    (let [size (shader-size)
+          list-cpu (+ (.memory-cpu queue) PROGRAM-BYTES)
+          list-gpu (+ (.memory-gpu queue) PROGRAM-BYTES)
+          source-offset (: 40960 u64)
+          expected (cast u64 (primitive/alloc-static (array u32 4800)))
+          source (canvas/Layer :pixels (+ (.frame-cpu queue) source-offset) :device (+ (.frame-gpu queue) source-offset)
+                               :pitch 8 :width 8 :height 8 :rgb false)
+          target (canvas/Layer :pixels expected :device (.frame-gpu queue)
+                               :pitch 80 :width 80 :height 60 :rgb false)]
+      (when (or (= size 0) (> (cast u64 size) PROGRAM-BYTES))
+        (return-from :result "GPU drawing unavailable: the program does not fit"))
+      (for [i (range 0 (cast i64 size))]
+        (primitive/volatile-store! (index (cast (ptr u8) (.memory-cpu queue)) i)
+                                   (load (index (shader-code) i))))
+      (cache/synchronize! (.memory-cpu queue) PROGRAM-BYTES)
+      (canvas/write-fixture-source! (.pixels source))
+      (for [i (range 0 4800)]
+        (primitive/volatile-store! (index (cast (ptr u32) (.frame-cpu queue)) i) (: 0xdeadbeef u32)))
+      (cache/synchronize! (.frame-cpu queue) cube/OUTPUT-BYTES)
+      ; The same memory holds the CPU's list, then the GPU's.
+      (canvas/record-on! list-cpu 0)
+      (canvas/draw-fixture! target source)
+      (canvas/run-list!)
+      (canvas/record-on! list-cpu list-gpu)
+      (canvas/draw-fixture! target source)
+      (when (not (launch! queue (canvas/recorded) false 0))
+        (return-from :result "GPU drawing unavailable: the queue refused the test picture"))
+      (while (not (finished? queue))
+        (when (clock/expired? (.deadline (state)))
+          (return-from :result "GPU drawing unavailable: the test picture timed out")))
+      (cache/synchronize! (.frame-cpu queue) 19200)
+      (for [i (range 0 4800)]
+        (when (!= (primitive/volatile-load u32 (index (cast (ptr u32) (.frame-cpu queue)) i))
+                  (load (index (cast (ptr u32) expected) i)))
+          (return-from :result "GPU drawing unavailable: the test picture differs from the CPU's")))
+      "")))
+
+; Take over drawing. The display swap must be running.
+(defn start! [(queue Queue)] (-> (slice u8))
+  (block :result
+    (when (not (scanout/running?))
+      (return-from :result "GPU drawing unavailable: the display swap is not running"))
+    (when (not (display/blue-first?))
+      (return-from :result "GPU drawing unavailable: unsupported pixel layout"))
+    (let [problem (verify-drawing! queue)]
+      (when (!= problem "")
+        (canvas/use-cpu!)
+        (return-from :result problem)))
+    (let [compositor (state)]
+      (set! (.hidden compositor) (cast u32 (display/take-hidden-buffer!)))
+      (set! (.queue compositor) queue)
+      (set! (.stage compositor) (Stage::Idle))
+      (set! (.active compositor) true)
+      (advance-cube! (cube/yaw 0))
+      (canvas/accelerate!
+        (canvas/Device :layers (scanout/layer-memory) :layer-bytes (scanout/layer-bytes)
+                       :cube (.frame-gpu queue)
+                       :memory (+ (.memory-cpu queue) PROGRAM-BYTES)
+                       :address (+ (.memory-gpu queue) PROGRAM-BYTES)
+                       :target (fnptr-of target!) :pitch (display/scanout-stride)
+                       :submit (fnptr-of submit!) :poll (fnptr-of poll!)))
+      "The GPU draws the desktop")))
+
+; Check the packets without a GPU.
+(defn verify! [] (-> bool)
+  (let [out (packet-memory)
+        list (cast u64 (primitive/alloc-static (array u32 64)))
+        entry (cast (ptr canvas/Command) list)]
+    (store! entry (zeroed canvas/Command))
+    (set! (.width entry) 17)
+    (set! (.height entry) 8)
+    (let [count (commands! out 0 PACKET-WORDS 0x123450000 list 0x234560040 1)]
+      (and (= (- (cast u64 (index entry 1)) list) 64)
+           (> (shader-size) 0) (<= (cast u64 (shader-size)) PROGRAM-BYTES) (!= (shader-resource1) 0)
+           (= (load (index out 0)) 0xc0004600)
+           (= (load (index out 1)) 0x407)
+           (= (load (index out (- count 19))) 0xc0027602)
+           (= (load (index out (- count 18))) 0x240)
+           (= (load (index out (- count 17))) 0x34560040)
+           (= (load (index out (- count 16))) 2)
+           (= (load (index out (- count 15))) 0xc0031502)
+           (= (load (index out (- count 14))) 3)
+           (= (load (index out (- count 13))) 1)
+           (= (load (index out (- count 10))) 0xc0004600)
+           (= (commands! out 0 64 0x123450000 list 0x234560040 1) 0)
+           (= (commands! out 0 PACKET-WORDS 0x123450000 list 0x234560041 1) 0)))))

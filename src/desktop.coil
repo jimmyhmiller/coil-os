@@ -4,6 +4,7 @@
 (import "clock" :as clock)
 (import "bluetooth-debug" :as debug)
 (import "amd-cube" :as native-cube)
+(import "canvas" :as canvas)
 (import "display" :as display)
 (import "input" :as input)
 (import "ps2" :as ps2)
@@ -97,223 +98,160 @@
   (place! desktop (/ (- (display/width) CARD-WIDTH) 2)
                   (/ (- (display/height) CARD-HEIGHT) 2)))
 
-(defn rectangle! [(pixels (ptr u32))
-                  (x i64)
-                  (y i64)
-                  (width i64)
-                  (height i64)
-                  (color u32)] (-> void)
-  (let [left (clamp x (display/width))
-        right (clamp (+ x width) (display/width))
-        top (clamp y (display/height))
-        bottom (clamp (+ y height) (display/height))
-        pitch (display/pitch)
-        pixel (display/pixel-color color)]
-    (when (not (and (>= (* (- right left) (- bottom top)) 128)
-                    (display/fill! left top (- right left) (- bottom top) color)))
-      (for [row (range top bottom)]
-        (for [column (range left right)]
-          (primitive/volatile-store! (index pixels
-                                            (+ (* row pitch) column))
-                                     pixel))))))
+; Each layer is drawn only when its contents change. A frame then places the
+; layers on the screen, so moving a window or the cursor redraws neither.
+(const DIALOG-WIDTH 568)
+(const DIALOG-HEIGHT 124)
+(const CURSOR-WIDTH 10)
+(const CURSOR-HEIGHT 15)
+(const VIRGL-SIZE 64)
+(const CLEAR (: 0xffff00ff u32)) ; marks the cursor's transparent pixels
 
-; Five columns, seven rows. Each value contains seven 5-bit rows.
-(defn glyph [(character u8)] (-> u64)
-  (case character
-    65 0x3a31fc631  ; A
-    66 0x7a31f463e  ; B
-    67 0x3a308422e  ; C
-    68 0x7a318c63e  ; D
-    69 0x7e10f421f  ; E
-    70 0x7e10f4210  ; F
-    71 0x3a30bc62f  ; G
-    72 0x4631fc631  ; H
-    73 0x38842108e  ; I
-    74 0x1c4214a4c  ; J
-    75 0x4654c5251  ; K
-    76 0x42108421f  ; L
-    77 0x4775ac631  ; M
-    78 0x4739ace71  ; N
-    79 0x3a318c62e  ; O
-    80 0x7a31f4210  ; P
-    81 0x3a318d64d  ; Q
-    82 0x7a31f5251  ; R
-    83 0x3e107043e  ; S
-    84 0x7c8421084  ; T
-    85 0x46318c62e  ; U
-    86 0x46318c544  ; V
-    87 0x4631ad771  ; W
-    88 0x462a22a31  ; X
-    89 0x462a21084  ; Y
-    90 0x7c222221f  ; Z
-    48 0x3a33ae62e  ; 0
-    49 0x11842108e  ; 1
-    50 0x3a211111f  ; 2
-    51 0x7c440862e  ; 3
-    52 0x08ca97c42  ; 4
-    53 0x7e1e0862e  ; 5
-    54 0x1910f462e  ; 6
-    55 0x7c2222108  ; 7
-    56 0x3a317462e  ; 8
-    57 0x3a317844c  ; 9
-    45 0x0000f8000  ; -
-    46 0x00000018c  ; .
-    44 0x000000188  ; ,
-    58 0x018c03180  ; :
-    47 0x042222210  ; /
-    63 0x3a2221004  ; ?
-    33 0x108421004  ; !
-    64 0x3a37ade0e  ; @
-    35 0x295f57d4a  ; #
-    36 0x11f4717c4  ; $
-    37 0x672222273  ; %
-    94 0x115100000  ; ^
-    38 0x32544564d  ; &
-    42 0x02aefbaa0  ; *
-    40 0x088842082  ; (
-    41 0x208210888  ; )
-    95 0x00000001f  ; _
-    43 0x0084f9080  ; +
-    61 0x001f07c00  ; =
-    60 0x044441041  ; <
-    62 0x410411110  ; >
-    97 0x000e0be2f  ; a
-    98 0x4216cc63e  ; b
-    99 0x000e8422e  ; c
-    100 0x042d9c62f  ; d
-    101 0x000e8fe0e  ; e
-    102 0x1928e2108  ; f
-    103 0x01f18bc2e  ; g
-    104 0x4216cc631  ; h
-    105 0x100c2108e  ; i
-    106 0x080610a4c  ; j
-    107 0x4212a6292  ; k
-    108 0x30842108e  ; l
-    109 0x001aad6b5  ; m
-    110 0x0016cc631  ; n
-    111 0x000e8c62e  ; o
-    112 0x001e8fa10  ; p
-    113 0x000f8bc21  ; q
-    114 0x0016cc210  ; r
-    115 0x000f8383e  ; s
-    116 0x211c42126  ; t
-    117 0x00118c66d  ; u
-    118 0x00118c544  ; v
-    119 0x00118d6aa  ; w
-    120 0x001151151  ; x
-    121 0x00118bc2e  ; y
-    122 0x001f1111f  ; z
-    0))
+(defstruct Layers
+  [(background canvas/Layer) (notes canvas/Layer) (dialog canvas/Layer)
+   (cursor canvas/Layer) (virgl canvas/Layer)
+   (background-stale bool) (notes-stale bool) (dialog-stale bool) (cursor-stale bool)
+   (accelerated bool)])
 
-(defn label! [(pixels (ptr u32)) (x i64) (y i64) (text (slice u8)) (color u32)]
-  (-> void)
-  (for [i (range 0 (len text))]
-    (let [bits (glyph (get text i))]
-      (for [row (range 0 7)]
-        (for [column (range 0 5)]
-          (let [shift (cast u64 (- 34 (+ (* row 5) column)))]
-            (when (!= (& (>> bits shift) 1) 0)
-              (rectangle! pixels
-                          (+ x (+ (* i 14) (* column 2)))
-                          (+ y (* row 2))
-                          2
-                          2
-                          color))))))))
+(defn layers [] (-> (ptr Layers))
+  (primitive/alloc-static Layers))
 
-(defn cursor! [(pixels (ptr u32)) (x i64) (y i64)] (-> void)
-  (for [row (range 0 15)]
-    (rectangle! pixels x (+ y row) (+ 2 (/ row 2)) 1 0x0015222c)
-    (when (and (> row 1) (< row 13))
-      (rectangle! pixels (+ x 1) (+ y row) (/ row 2) 1 0x00f4f6ee))))
+(defn mark-all-stale! [] (-> void)
+  (let [layers (layers)]
+    (set! (.background-stale layers) true)
+    (set! (.notes-stale layers) true)
+    (set! (.dialog-stale layers) true)
+    (set! (.cursor-stale layers) true)))
 
-(defn native-cube! [(pixels (ptr u32)) (address u64) (x i64) (y i64)] (-> void)
-  (let [source (cast (ptr u32) address)]
-    (for [row (range 0 native-cube/HEIGHT)]
-      (for [column (range 0 native-cube/WIDTH)]
-        (let [color (primitive/volatile-load u32
-                      (index source (+ (* row native-cube/WIDTH) column)))]
-          (rectangle! pixels (+ x (* column 2)) (+ y (* row 2)) 2 2 (& color 0xffffff)))))))
+(defn create-layers! [] (-> bool)
+  (let [layers (layers)]
+    (set! (.background layers) (canvas/allocate-layer! (display/width) (display/height)))
+    (set! (.notes layers) (canvas/allocate-layer! CARD-WIDTH CARD-HEIGHT))
+    (set! (.dialog layers) (canvas/allocate-layer! DIALOG-WIDTH DIALOG-HEIGHT))
+    (set! (.cursor layers) (canvas/allocate-layer! CURSOR-WIDTH CURSOR-HEIGHT))
+    (set! (.virgl layers) (canvas/allocate-layer! VIRGL-SIZE VIRGL-SIZE))
+    (set! (.rgb (field layers virgl)) true)
+    (mark-all-stale!)
+    (and (!= (.pixels (.background layers)) 0) (!= (.pixels (.notes layers)) 0)
+         (!= (.pixels (.dialog layers)) 0) (!= (.pixels (.cursor layers)) 0)
+         (!= (.pixels (.virgl layers)) 0))))
 
-(defn compose-desktop! [(desktop (ptr Desktop))] (-> void)
-  (let [pixels (display/back-buffer)
-        x (.window-x desktop)
-        y (.window-y desktop)
-        accent (if (.theme desktop) (: 0x00eda675 u32) (: 0x0077d8bb u32))
+; When drawing moves between the CPU and the GPU, layers move with it.
+(defn follow-renderer! [] (-> void)
+  (let [layers (layers)]
+    (when (!= (.accelerated layers) (canvas/accelerated?))
+      (when (canvas/accelerated?)
+        (canvas/assign-device! (field layers background))
+        (canvas/assign-device! (field layers notes))
+        (canvas/assign-device! (field layers dialog))
+        (canvas/assign-device! (field layers cursor)))
+      (set! (.accelerated layers) (canvas/accelerated?))
+      (mark-all-stale!))))
+
+(defn keyboard? [(desktop (ptr Desktop))] (-> bool)
+  (or (.input-ready desktop) (wired/keyboard-active?) (!= (& (xhci/bluetooth-input-kind) 1) 0)))
+
+(defn mouse? [(desktop (ptr Desktop))] (-> bool)
+  (or (.input-ready desktop) (wired/mouse-active?) (!= (& (xhci/bluetooth-input-kind) 2) 0)))
+
+(defn accent [(desktop (ptr Desktop))] (-> u32)
+  (if (.theme desktop) 0x00eda675 0x0077d8bb))
+
+(defn draw-cursor! [] (-> void)
+  (let [out (.cursor (layers))]
+    ; The fill color passes through the pixel layout, as the stamp key does.
+    (canvas/fill! out 0 0 CURSOR-WIDTH CURSOR-HEIGHT CLEAR)
+    (for [row (range 0 CURSOR-HEIGHT)]
+      (canvas/fill! out 0 row (+ 2 (/ row 2)) 1 0x0015222c)
+      (when (and (> row 1) (< row 13))
+        (canvas/fill! out 1 row (/ row 2) 1 0x00f4f6ee)))))
+
+(defn draw-notes! [(desktop (ptr Desktop))] (-> void)
+  (let [out (.notes (layers))
+        accent (accent desktop)
+        ink (: 0x0015222c u32)
+        keys (keyboard? desktop)
+        mouse (mouse? desktop)]
+    (canvas/fill! out 0 0 CARD-WIDTH CARD-HEIGHT 0x00f2efdf)
+    (canvas/fill! out 0 0 CARD-WIDTH TITLE-HEIGHT accent)
+    (canvas/text! out 18 15 "NOTES" ink)
+    (canvas/fill! out 456 10 32 24 ink)
+    (canvas/fill! out 466 17 12 10 accent)
+    (canvas/fill! out 18 70 464 52 0x00ffffff)
+    (canvas/text! out 30 89
+                  (slice::new (cast (ptr u8) (field desktop text)) (.length desktop)) ink)
+    (when keys
+      (canvas/fill! out (+ 30 (* (.length desktop) 14)) 87 2 18 ink)
+      (canvas/text! out 18 175 "TYPE TO EDIT - TAB CHANGES COLOR" ink))
+    (when mouse (canvas/text! out 18 151 "DRAG THE TITLE BAR" ink))
+    (when (not (or keys mouse))
+      (canvas/text! out 18 151 "KEYBOARD AND MOUSE UNAVAILABLE" ink))))
+
+(defn searching? [(desktop (ptr Desktop))] (-> bool)
+  (or (= (.passkey desktop) input/SEARCH-KEYBOARD) (= (.passkey desktop) input/SEARCH-MOUSE)))
+
+(defn draw-dialog! [(desktop (ptr Desktop))] (-> void)
+  (let [out (.dialog (layers))
+        ink (: 0x0015222c u32)]
+    (canvas/fill! out 0 0 DIALOG-WIDTH DIALOG-HEIGHT 0x00e5eee9)
+    (cond
+      (searching? desktop)
+        (do
+          (canvas/text! out 24 33
+                        (if (= (.passkey desktop) input/SEARCH-KEYBOARD)
+                            "PUT YOUR KEYBOARD IN PAIRING MODE"
+                            "PUT YOUR MOUSE IN PAIRING MODE")
+                        ink)
+          (canvas/text! out 24 66 "SEARCHING FOR BLUETOOTH INPUT" ink))
+      (< (.passkey desktop) input/NO-PASSKEY)
+        (let [(mut digits) (zeroed (array u8 6))
+              text (cast (ptr u8) (mut digits))
+              (mut remaining) (.passkey desktop)]
+          (for [i (range 0 6)]
+            (store! (index text (- 5 i)) (+ 48 (cast u8 (% remaining 10))))
+            (set! remaining (/ remaining 10)))
+          (canvas/text! out 24 21 "TYPE THIS CODE ON THE KEYBOARD" ink)
+          (canvas/text! out 24 51 (slice::new text 6) ink)
+          (canvas/text! out 24 81 "THEN PRESS ENTER" ink)))))
+
+(defn draw-background! [(desktop (ptr Desktop))] (-> void)
+  (let [out (.background (layers))
         width (display/width)
         height (display/height)
-        side (side-x)
-        paper (: 0x00f2efdf u32)
-        ink (: 0x0015222c u32)
-        words
-          (slice::new (cast (ptr u8) (field desktop text)) (.length desktop))]
-    (rectangle! pixels 0 0 (display/width) (display/height) 0x001b2938)
-    (rectangle! pixels 0 0 (display/width) 4 accent)
-    (label! pixels 28 22 "COIL OS" 0x00e5eee9)
-    (rectangle! pixels (+ x 8) (+ y 8) CARD-WIDTH CARD-HEIGHT 0x00121c27)
-    (rectangle! pixels x y CARD-WIDTH CARD-HEIGHT paper)
-    (rectangle! pixels x y CARD-WIDTH TITLE-HEIGHT accent)
-    (label! pixels (+ x 18) (+ y 15) "NOTES" ink)
-    (rectangle! pixels (+ x 456) (+ y 10) 32 24 ink)
-    (rectangle! pixels (+ x 466) (+ y 17) 12 10 accent)
-    (rectangle! pixels (+ x 18) (+ y 70) 464 52 0x00ffffff)
-    (label! pixels (+ x 30) (+ y 89) words ink)
-    (let [keys (or (.input-ready desktop) (wired/keyboard-active?) (!= (& (xhci/bluetooth-input-kind) 1) 0))
-          mouse (or (.input-ready desktop) (wired/mouse-active?) (!= (& (xhci/bluetooth-input-kind) 2) 0))]
-      (when keys
-        (rectangle! pixels
-                    (+ (+ x 30) (* (.length desktop) 14))
-                    (+ y 87)
-                    2
-                    18
-                    ink)
-        (label! pixels
-                (+ x 18)
-                (+ y 175)
-                "TYPE TO EDIT - TAB CHANGES COLOR"
-                ink))
-      (when mouse (label! pixels (+ x 18) (+ y 151) "DRAG THE TITLE BAR" ink))
-      (when (not (or keys mouse))
-        (label! pixels (+ x 18) (+ y 151) "KEYBOARD AND MOUSE UNAVAILABLE" ink)))
+        side (side-x)]
+    (canvas/fill! out 0 0 width height 0x001b2938)
+    (canvas/fill! out 0 0 width 4 (accent desktop))
+    (canvas/text! out 28 22 "COIL OS" 0x00e5eee9)
     (when (> (len (.collector-status desktop)) 0)
       (let [status (.collector-status desktop)
             count (if (> (len status) 64) 64 (len status))]
-        (rectangle! pixels 18 (- height 162) (- width 36) 24 0x001b2938)
-        (label! pixels 28 (- height 157) (slice::new (slice::data status) count) 0x00e5eee9)))
+        (canvas/fill! out 18 (- height 162) (- width 36) 24 0x001b2938)
+        (canvas/text! out 28 (- height 157) (slice::new (slice::data status) count) 0x00e5eee9)))
     (when (> (len (.radeon-resources desktop)) 0)
-      (rectangle! pixels 18 (- height 136) (- width 36) 44 0x001b2938)
-      (label! pixels 28 (- height 133) (.radeon-resources desktop) 0x00e5eee9)
-      (label! pixels 28 (- height 112) (.radeon-mapping desktop) 0x00e5eee9))
+      (canvas/fill! out 18 (- height 136) (- width 36) 44 0x001b2938)
+      (canvas/text! out 28 (- height 133) (.radeon-resources desktop) 0x00e5eee9)
+      (canvas/text! out 28 (- height 112) (.radeon-mapping desktop) 0x00e5eee9))
     (when (> (len (.native-status desktop)) 0)
       (when (= (.native-cube desktop) 0)
-        (label! pixels (- width 370) 22
+        (canvas/text! out (- width 370) 22
                 (if (.native-initializing desktop) "RADEON 3D STARTING" "RADEON 3D UNAVAILABLE")
                 0x00e5eee9))
       (let [status (.native-status desktop)
             count (if (> (len status) 64) 64 (len status))]
-        (rectangle! pixels 18 (- height 91) (- width 36) 31 0x001b2938)
-        (label! pixels 28 (- height 82) (slice::new (slice::data status) count) 0x00e5eee9)))
+        (canvas/fill! out 18 (- height 91) (- width 36) 31 0x001b2938)
+        (canvas/text! out 28 (- height 82) (slice::new (slice::data status) count) 0x00e5eee9)))
     (when (!= (.native-cube desktop) 0)
-      (label! pixels side 22 "RADEON 3D" 0x00e5eee9)
-      (native-cube! pixels (.native-cube desktop) side (cube-y desktop))
+      (canvas/text! out side 22 "RADEON 3D" 0x00e5eee9)
       (when (= (.native-status desktop) "")
-        (label! pixels side 256 (if (.native-paused desktop) "F3 RESUME" "F3 PAUSE") 0x00e5eee9)))
+        (canvas/text! out side 256 (if (.native-paused desktop) "F3 RESUME" "F3 PAUSE") 0x00e5eee9)))
     (when (.gpu-visible desktop)
-      (label! pixels (- width 208) 22 "VIRGL 3D" 0x00e5eee9)
-      (if (.gpu-image desktop)
-          (for [y (range 0 64)]
-            (for [x (range 0 64)]
-              (let [color (virgl/pixel (cast u32 (+ (* (- 63 y) 64) x)))]
-                (rectangle! pixels
-                            (+ (- width 208) (* x 3))
-                            (+ 48 (* y 3))
-                            3
-                            3
-                            (& color 0xffffff)))))
-          (rectangle! pixels (- width 80) 17 52 24 (& (.gpu-color desktop) 0xffffff))))
+      (canvas/text! out (- width 208) 22 "VIRGL 3D" 0x00e5eee9)
+      (when (not (.gpu-image desktop))
+        (canvas/fill! out (- width 80) 17 52 24 (& (.gpu-color desktop) 0xffffff))))
     (when (and (.pairing-available desktop)
                (= (.passkey desktop) input/NO-PASSKEY)
                (= (& (xhci/bluetooth-input-kind) 2) 0))
-      (label! pixels 28 48 "F2 PAIR MOUSE" 0x00e5eee9))
+      (canvas/text! out 28 48 "F2 PAIR MOUSE" 0x00e5eee9))
     (when (and (= (.passkey desktop) input/NO-PASSKEY)
                (or (= (xhci/bluetooth-input-kind) 3)
                    (> (len (.bluetooth-status desktop)) 0)))
@@ -325,48 +263,22 @@
                          "BLUETOOTH KEYBOARD AND MOUSE VERIFIED")
                        (.bluetooth-status desktop))
             (mut count) (if (> (len status) 40) 40 (len status))]
-        (rectangle! pixels (- width 624) (- height 54) 596 45 0x001b2938)
+        (canvas/fill! out (- width 624) (- height 54) 596 45 0x001b2938)
         (when (< count (len status))
           (while (and (> count 24) (!= (get status count) 32))
             (set! count (- count 1))))
-        (label! pixels (- width 612) (- height 50) (slice::new (slice::data status) count) 0x00e5eee9)
+        (canvas/text! out (- width 612) (- height 50) (slice::new (slice::data status) count) 0x00e5eee9)
         (when (< count (len status))
           (let [start (if (= (get status count) 32) (+ count 1) count)
                 remaining (- (len status) start)]
-            (label! pixels (- width 612) (- height 30)
+            (canvas/text! out (- width 612) (- height 30)
                     (slice::new (index (slice::data status) start)
                                 (if (> remaining 40) 40 remaining))
-                    0x00e5eee9)))))
-    (when (or (= (.passkey desktop) input/SEARCH-KEYBOARD)
-              (= (.passkey desktop) input/SEARCH-MOUSE))
-      (let [left (/ (- width 568) 2)
-            top (/ (- height 103) 2)]
-        (rectangle! pixels left top 568 103 0x00e5eee9)
-        (label! pixels (+ left 24) (+ top 23)
-                (if (= (.passkey desktop) input/SEARCH-KEYBOARD)
-                    "PUT YOUR KEYBOARD IN PAIRING MODE"
-                    "PUT YOUR MOUSE IN PAIRING MODE")
-                ink)
-        (label! pixels (+ left 24) (+ top 56) "SEARCHING FOR BLUETOOTH INPUT" ink)))
-    (when (< (.passkey desktop) input/NO-PASSKEY)
-      (let [(mut digits) (zeroed (array u8 6))
-            text (cast (ptr u8) (mut digits))
-            (mut remaining) (.passkey desktop)
-            left (/ (- width 568) 2)
-            top (/ (- height 124) 2)]
-        (for [i (range 0 6)]
-          (store! (index text (- 5 i)) (+ 48 (cast u8 (% remaining 10))))
-          (set! remaining (/ remaining 10)))
-        (rectangle! pixels left top 568 124 0x00e5eee9)
-        (label! pixels (+ left 24) (+ top 21) "TYPE THIS CODE ON THE KEYBOARD" ink)
-        (label! pixels (+ left 24) (+ top 51) (slice::new text 6) ink)
-        (label! pixels (+ left 24) (+ top 81) "THEN PRESS ENTER" ink)))
-    (when (or (.input-ready desktop) (wired/mouse-active?) (!= (& (xhci/bluetooth-input-kind) 2) 0))
-      (cursor! pixels (.cursor-x desktop) (.cursor-y desktop)))))
+                    0x00e5eee9)))))))
 
 (const MAX-DIAGNOSTIC-ROWS 128)
 
-(defn diagnostic-lines! [(pixels (ptr u32)) (history (slice u8)) (columns i64)] (-> void)
+(defn diagnostic-lines! [(out canvas/Layer) (history (slice u8)) (columns i64)] (-> void)
   (let [rows (clamp (/ (- (display/height) 130) 18) MAX-DIAGNOSTIC-ROWS)
         (mut starts) (zeroed (array i64 128))
         (mut counts) (zeroed (array i64 128))
@@ -384,44 +296,97 @@
     (let [first (if (> line rows) (- line rows) 0)]
       (for [row (range first line)]
         (let [slot (% row rows)]
-          (label! pixels 28 (+ 122 (* (- row first) 18))
+          (canvas/text! out 28 (+ 122 (* (- row first) 18))
                   (slice::new (index (slice::data history) (load (index (mut starts) slot)))
                               (load (index (mut counts) slot)))
                   0x00e5eee9))))))
 
-(defn compose-diagnostics! [(desktop (ptr Desktop))] (-> void)
-  (let [pixels (display/back-buffer)
+(defn draw-diagnostics! [(desktop (ptr Desktop))] (-> void)
+  (let [out (.background (layers))
         status (.native-status desktop)
         collector (.collector-status desktop)
         side (side-x)
         columns (/ (- (display/width) 56) 14)
-        beside-cube (/ (- side 44) 14)]
-    (rectangle! pixels 0 0 (display/width) (display/height) 0x001b2938)
-    (rectangle! pixels 0 0 (display/width) 4 0x0077d8bb)
-    (label! pixels 28 22 "COIL OS DIAGNOSTICS" 0x0077d8bb)
-    (label! pixels 28 50 (slice::new (slice::data status) (clamp (len status) columns)) 0x00e5eee9)
-    (label! pixels 28 73 (slice::new (slice::data collector) (clamp (len collector) columns)) 0x00e5eee9)
-    (rectangle! pixels 28 99 (- (display/width) 56) 1 0x0077d8bb)
-    (let [cube (.native-cube desktop)]
-      (diagnostic-lines! pixels (debug/history) (if (= cube 0) columns beside-cube))
-      (when (!= cube 0)
-        (label! pixels side 122 "RADEON 3D" 0x0077d8bb)
-        (native-cube! pixels cube side (cube-y desktop))))
+        beside-cube (/ (- side 44) 14)
+        cube (!= (.native-cube desktop) 0)]
+    (canvas/fill! out 0 0 (display/width) (display/height) 0x001b2938)
+    (canvas/fill! out 0 0 (display/width) 4 0x0077d8bb)
+    (canvas/text! out 28 22 "COIL OS DIAGNOSTICS" 0x0077d8bb)
+    (canvas/text! out 28 50 (slice::new (slice::data status) (clamp (len status) columns)) 0x00e5eee9)
+    (canvas/text! out 28 73 (slice::new (slice::data collector) (clamp (len collector) columns)) 0x00e5eee9)
+    (canvas/fill! out 28 99 (- (display/width) 56) 1 0x0077d8bb)
+    (diagnostic-lines! out (debug/history) (if cube beside-cube columns))
+    (when cube (canvas/text! out side 122 "RADEON 3D" 0x0077d8bb))
     (set! (.diagnostic-revision desktop) (debug/revision))))
 
-(defn compose! [(desktop (ptr Desktop))] (-> void)
-  (if (.diagnostics desktop) (compose-diagnostics! desktop) (compose-desktop! desktop)))
+; Copy the VirGL image, which is stored bottom row first.
+(defn read-virgl! [] (-> canvas/Layer)
+  (let [layer (.virgl (layers))]
+    (for [y (range 0 VIRGL-SIZE)]
+      (for [x (range 0 VIRGL-SIZE)]
+        (store! (index (cast (ptr u32) (.pixels layer)) (+ (* y VIRGL-SIZE) x))
+                (& (virgl/pixel (cast u32 (+ (* (- 63 y) 64) x))) 0xffffff))))
+    layer))
 
-(defn render! [(desktop (ptr Desktop))] (-> bool)
+(defn place-layers! [(desktop (ptr Desktop))] (-> void)
+  (let [layers (layers)
+        screen (canvas/screen)
+        x (.window-x desktop)
+        y (.window-y desktop)]
+    (canvas/image! screen 0 0 (.background layers) 1)
+    (when (!= (.native-cube desktop) 0)
+      (canvas/image! screen (side-x) (cube-y desktop)
+                     (canvas/cube-layer (.native-cube desktop) native-cube/WIDTH native-cube/HEIGHT) 2))
+    (when (not (.diagnostics desktop))
+      (when (and (.gpu-visible desktop) (.gpu-image desktop))
+        (canvas/image! screen (- (display/width) 208) 48 (read-virgl!) 3))
+      (canvas/fill! screen (+ x 8) (+ y 8) CARD-WIDTH CARD-HEIGHT 0x00121c27)
+      (canvas/image! screen x y (.notes layers) 1)
+      (when (or (searching? desktop) (< (.passkey desktop) input/NO-PASSKEY))
+        (canvas/image! screen (/ (- (display/width) DIALOG-WIDTH) 2)
+                       (/ (- (display/height) DIALOG-HEIGHT) 2) (.dialog layers) 1))
+      (when (mouse? desktop)
+        (canvas/stamp! screen (.cursor-x desktop) (.cursor-y desktop)
+                       (.cursor layers) (display/pixel-color CLEAR))))))
+
+(defn record-frame! [(desktop (ptr Desktop))] (-> void)
+  (let [layers (layers)]
+    (canvas/begin!)
+    (follow-renderer!)
+    (when (.background-stale layers)
+      (if (.diagnostics desktop) (draw-diagnostics! desktop) (draw-background! desktop)))
+    (when (.notes-stale layers) (draw-notes! desktop))
+    (when (.dialog-stale layers) (draw-dialog! desktop))
+    (when (.cursor-stale layers) (draw-cursor!))
+    (set! (.background-stale layers) false)
+    (set! (.notes-stale layers) false)
+    (set! (.dialog-stale layers) false)
+    (set! (.cursor-stale layers) false)
+    (place-layers! desktop)))
+
+; Show a frame. If the GPU stops while doing so, the CPU draws it again.
+(defn show-frame! [(desktop (ptr Desktop))] (-> bool)
   (set! (.stale desktop) false)
-  (compose! desktop)
-  (display/flip!))
+  (while (not (canvas/frame-ready?)) (do))
+  (record-frame! desktop)
+  (let [accelerated (canvas/accelerated?)]
+    (or (canvas/finish!)
+        (and accelerated (not (canvas/accelerated?))
+             (do (record-frame! desktop) (canvas/finish!))))))
+
+; Something other than the pointer changed, so redraw every layer.
+(defn render! [(desktop (ptr Desktop))] (-> bool)
+  (mark-all-stale!)
+  (show-frame! desktop))
 
 ; Draw at most one frame per display refresh. Input that arrives while the
 ; last frame is waiting to be shown is drawn together in the next one.
 (defn render-when-ready! [(desktop (ptr Desktop)) (changed bool)] (-> void)
   (when changed (set! (.stale desktop) true))
-  (when (and (.stale desktop) (display/frame-ready?)) (render! desktop)))
+  (let [ready (canvas/frame-ready?)]
+    ; The GPU may have just stopped, leaving the last frame unshown.
+    (when (!= (.accelerated (layers)) (canvas/accelerated?)) (set! (.stale desktop) true))
+    (when (and (.stale desktop) ready) (show-frame! desktop))))
 
 (defn show-pairing-passkey! :cc (cc/NativeCc::C) [(passkey u32)] (-> void)
   (let [desktop (state)]
@@ -445,7 +410,7 @@
     (set! (.cursor-x desktop) (/ (display/width) 2))
     (set! (.cursor-y desktop) (/ (display/height) 2))
     (center-window! desktop)
-    (set! (.active desktop) (render! desktop))
+    (set! (.active desktop) (and (create-layers!) (render! desktop)))
     (when (and probe-input (ps2/initialize!))
       (set! (.input-ready desktop) true)
       (set! (.active desktop) (render! desktop)))
@@ -455,7 +420,7 @@
   (let [desktop (state)]
     (when (.active desktop) (render! desktop))))
 
-; Redraw at the next poll.
+; Show a new frame at the next poll, without redrawing any layer.
 (defn invalidate! [] (-> void)
   (set! (.stale (state)) true))
 
@@ -494,7 +459,7 @@
   (let [x (.window-x desktop)
         y (.window-y desktop)]
     (case usage
-      0x3a (do (set! (.diagnostics desktop) (not (.diagnostics desktop))) true)
+      0x3a (do (set! (.diagnostics desktop) (not (.diagnostics desktop))) (mark-all-stale!) true)
       0x3b (do (set! (.pairing-requested desktop) true) false)
       0x3c
         (if (or (= (.native-cube desktop) 0) (!= (.native-status desktop) ""))
@@ -505,10 +470,10 @@
       0x50 (do (place! desktop (- x 12) y) true)
       0x4f (do (place! desktop (+ x 12) y) true)
       0x29 (do (center-window! desktop) true)
-      0x2b (do (set! (.theme desktop) (not (.theme desktop))) true)
+      0x2b (do (set! (.theme desktop) (not (.theme desktop))) (mark-all-stale!) true)
       0x2a
         (if (> (.length desktop) 0)
-            (do (set! (.length desktop) (- (.length desktop) 1)) true)
+            (do (set! (.length desktop) (- (.length desktop) 1)) (set! (.notes-stale (layers)) true) true)
             false)
       (let [character (key-character usage modifiers)]
         (if (or (= character 0) (= (.length desktop) MAX-TEXT))
@@ -518,6 +483,7 @@
                              (.length desktop))
                       character)
               (set! (.length desktop) (+ (.length desktop) 1))
+              (set! (.notes-stale (layers)) true)
               true))))))
 
 (defn pointer! [(desktop (ptr Desktop)) (dx i64) (dy i64) (buttons u8)]
@@ -547,7 +513,7 @@
                (>= local-y 0)
                (< local-y TITLE-HEIGHT))
       (if (and (>= local-x 456) (< local-x 488) (>= local-y 10) (< local-y 34))
-          (set! (.theme desktop) (not (.theme desktop)))
+          (do (set! (.theme desktop) (not (.theme desktop))) (mark-all-stale!))
           (do
             (set! (.dragging desktop) true)
             (set! (.drag-x desktop) local-x)
@@ -609,6 +575,7 @@
           (set! (.bluetooth-status desktop) "Bluetooth input disconnected"))
         (when (!= input-before (xhci/observed-bluetooth-input-kind))
           (set! changed true))
+        (when changed (mark-all-stale!))
         (set! changed (or (drain-queued-input! desktop) changed))
         (set! changed (or (poll-wired-input! desktop) changed))
         (when (and (.gpu-animated desktop)
@@ -618,9 +585,10 @@
                 (set! (.next-frame desktop) (clock/deadline 40))
                 (set! changed true))
               (set! (.gpu-animated desktop) false)))
-        (render-when-ready! desktop
-          (or changed (and (.diagnostics desktop)
-                           (!= (.diagnostic-revision desktop) (debug/revision)))))))))
+        (when (and (.diagnostics desktop) (!= (.diagnostic-revision desktop) (debug/revision)))
+          (set! (.background-stale (layers)) true)
+          (set! changed true))
+        (render-when-ready! desktop changed)))))
 
 (defn show-collector-status! [(message (slice u8))] (-> void)
   (let [desktop (state)]
@@ -673,17 +641,23 @@
     (set! (.native-rotation desktop) false)
     pending))
 
-; Redraw once. The time to draw leaves out the copy and any wait for a swap.
+; Time one frame that redraws every layer.
 (defn frame-timing! [] (-> (slice u8))
-  (let [desktop (state)
-        start (clock/microseconds)]
-    (compose! desktop)
-    (let [drawn (- (clock/microseconds) start)]
-      (display/flip!)
-      (display/describe-timing drawn))))
+  (let [desktop (state)]
+    (while (not (canvas/frame-ready?)) (do))
+    (mark-all-stale!)
+    (let [start (clock/microseconds)]
+      (record-frame! desktop)
+      (when (not (canvas/accelerated?)) (canvas/run-list!))
+      (let [drawn (- (clock/microseconds) start)]
+        (if (canvas/accelerated?) (canvas/finish!) (display/flip!))
+        (display/describe-timing (if (canvas/accelerated?) "GPU drawing, record "
+                                     "CPU drawing, draw ")
+                                 drawn (not (canvas/accelerated?)))))))
 
 (defn show-native-paused! [(paused bool)] (-> void)
   (set! (.native-paused (state)) paused)
+  (set! (.background-stale (layers)) true)
   (invalidate!))
 
 (defn show-gpu! [(color u32)] (-> void)

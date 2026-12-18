@@ -1,0 +1,290 @@
+(module canvas)
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "bluetooth-debug" :as debug)
+(import "display" :as display)
+(import "font" :as font)
+(import "gfx-paint-shader" :as shader)
+(import "physical-memory" :as memory)
+
+(export Layer allocate-layer! screen begin! fill! text! image! stamp! finish! frame-ready?
+        Command COMMAND-WORDS FONT-OFFSET MEMORY-BYTES Device WAITING DONE FAILED
+        accelerate! accelerated? use-cpu! assign-device! cube-layer record-on! recorded run-list!
+        draw-fixture! write-fixture-source! verify!)
+
+; Drawing is recorded as a list of commands. A GPU runs the list if one has
+; been attached, otherwise the CPU does. Both follow gfx-paint-shader.
+
+; A block of pixels. 'pixels' is where the CPU sees it, 'device' is the GPU's.
+; 'rgb' marks 24-bit RGB, which the CPU converts to the framebuffer's layout.
+(defstruct Layer
+  [(pixels u64) (device u64) (pitch i64) (width i64) (height i64) (rgb bool)])
+
+; tools/shaders/paint.ll reads these fields by word position.
+(defstruct Command
+  [(width u32) (height u32) (kind u32) (color u32)
+   (pitch u32) (source-pitch u32) (scale u32) (skip-x u32)
+   (skip-y u32) (rgb u32) (target u64) (source u64) (font u64)])
+
+(const COMMAND-WORDS 16)
+(const COMMANDS 256)
+(const TEXT-BYTES 12288)
+(const FONT-OFFSET (cast u64 (* COMMANDS COMMAND-WORDS 4)))
+(const TEXT-OFFSET (+ FONT-OFFSET (cast u64 (* font/GLYPHS 8))))
+(const MEMORY-BYTES (+ TEXT-OFFSET (cast u64 TEXT-BYTES)))
+
+(const WAITING (: 0 u32))
+(const DONE (: 1 u32))
+(const FAILED (: 2 u32))
+
+; 'submit' starts the recorded commands and shows the result when they finish.
+; 'poll' reports whether that has happened. Neither waits for the GPU.
+(defstruct Device
+  [(memory u64)        ; MEMORY-BYTES of command memory, as the CPU sees it
+   (address u64)       ; the same memory, as the GPU sees it
+   (layers u64)        ; GPU memory for layers
+   (layer-bytes u64)
+   (cube u64)          ; the cube's pixels, as the GPU sees them
+   (target (fnptr (cc/NativeCc::C) [] u64))
+   (pitch i64)
+   (submit (fnptr (cc/NativeCc::C) [u32] bool))
+   (poll (fnptr (cc/NativeCc::C) [] u32))])
+
+(defstruct Canvas
+  [(memory u64) (address u64) (device Device) (active bool)
+   (count i64) (text i64) (overflow bool) (layers-used u64)])
+
+(defn state [] (-> (ptr Canvas))
+  (primitive/alloc-static Canvas))
+
+(defn accelerated? [] (-> bool)
+  (.active (state)))
+
+; Record into this memory. An address of 0 records for the CPU.
+(defn record-on! [(memory u64) (address u64)] (-> void)
+  (let [canvas (state)]
+    (set! (.memory canvas) memory)
+    (set! (.address canvas) address)
+    (font/write-table! (cast (ptr u64) (+ memory FONT-OFFSET)))
+    (begin!)))
+
+(defn use-cpu! [] (-> void)
+  (set! (.active (state)) false)
+  (record-on! (cast u64 (primitive/alloc-static (array u64 4096))) 0))
+
+(defn begin! [] (-> void)
+  (let [canvas (state)]
+    (if (= (.memory canvas) 0)
+        (use-cpu!)
+        (do
+          (set! (.count canvas) 0)
+          (set! (.text canvas) 0)
+          (set! (.overflow canvas) false)))))
+
+(defn accelerate! [(device Device)] (-> void)
+  (set! (.device (state)) device)
+  (set! (.active (state)) true)
+  (set! (.layers-used (state)) 0)
+  (record-on! (.memory device) (.address device)))
+
+(defn recorded [] (-> i64)
+  (.count (state)))
+
+(defn allocate-layer! [(width i64) (height i64)] (-> Layer)
+  (let [pixels (memory/allocate! (/ (+ (cast u64 (* width height 4)) 4095) 4096) 4096 0x0000800000000000)]
+    (Layer :pixels pixels :device 0 :pitch width :width width :height height :rgb false)))
+
+; Give a layer its own GPU memory. Its contents must be drawn again.
+(defn assign-device! [(layer (ptr Layer))] (-> void)
+  (let [canvas (state)
+        device (field canvas device)
+        bytes (& (+ (cast u64 (* (.pitch layer) (.height layer) 4)) 255) 0xffffffffffffff00)]
+    (if (> bytes (- (.layer-bytes device) (.layers-used canvas)))
+        (do
+          (debug/note! "GPU drawing stopped: no memory for a layer")
+          (use-cpu!))
+        (do
+          (set! (.device layer) (+ (.layers device) (.layers-used canvas)))
+          (set! (.layers-used canvas) (+ (.layers-used canvas) bytes))))))
+
+(defn cube-layer [(pixels u64) (width i64) (height i64)] (-> Layer)
+  (Layer :pixels pixels :device (.cube (field (state) device))
+         :pitch width :width width :height height :rgb true))
+
+; The frame being drawn.
+(defn screen [] (-> Layer)
+  (let [canvas (state)
+        device (field canvas device)]
+    (if (.active canvas)
+        (Layer :pixels 0 :device (call-ptr (.target device)) :pitch (.pitch device)
+               :width (display/width) :height (display/height) :rgb false)
+        (Layer :pixels (cast u64 (display/back-buffer)) :device 0 :pitch (display/pitch)
+               :width (display/width) :height (display/height) :rgb false))))
+
+(defn address [(layer Layer)] (-> u64)
+  (if (= (.address (state)) 0) (.pixels layer) (.device layer)))
+
+(defn command [(memory u64) (n i64)] (-> (ptr Command))
+  (index (cast (ptr Command) memory) n))
+
+; Clip to the target and add a command. Returns None if nothing is visible.
+(defn add! [(target Layer) (x i64) (y i64) (width i64) (height i64) (kind u32) (color u32)]
+  (-> (Option (ptr Command)))
+  (let [canvas (state)
+        left (if (< x 0) 0 x)
+        top (if (< y 0) 0 y)
+        right (if (> (+ x width) (.width target)) (.width target) (+ x width))
+        bottom (if (> (+ y height) (.height target)) (.height target) (+ y height))]
+    (cond (or (>= left right) (>= top bottom)) (None)
+          (= (.count canvas) COMMANDS) (do (set! (.overflow canvas) true) (None))
+          :else
+            (let [entry (command (.memory canvas) (.count canvas))]
+              (store! entry
+                (Command :width (cast u32 (- right left)) :height (cast u32 (- bottom top))
+                         :kind kind :color color
+                         :pitch (cast u32 (.pitch target)) :source-pitch 0 :scale 1
+                         :skip-x (cast u32 (- left x)) :skip-y (cast u32 (- top y)) :rgb 0
+                         :target (+ (address target)
+                                    (cast u64 (* (+ (* top (.pitch target)) left) 4)))
+                         :source 0
+                         :font (+ (if (= (.address canvas) 0) (.memory canvas) (.address canvas))
+                                  FONT-OFFSET)))
+              (set! (.count canvas) (+ (.count canvas) 1))
+              (Some entry)))))
+
+(defn fill! [(target Layer) (x i64) (y i64) (width i64) (height i64) (color u32)] (-> void)
+  (add! target x y width height shader/FILL (display/pixel-color color))
+  (do))
+
+(defn copy! [(target Layer) (x i64) (y i64) (source Layer) (scale i64) (kind u32) (key u32)] (-> void)
+  (match (add! target x y (* (.width source) scale) (* (.height source) scale) kind key)
+    (None [] (do))
+    (Some [entry]
+      (set! (.source entry) (address source))
+      (set! (.source-pitch entry) (cast u32 (.pitch source)))
+      (set! (.scale entry) (cast u32 scale))
+      (set! (.rgb entry) (if (.rgb source) 1 0)))))
+
+(defn image! [(target Layer) (x i64) (y i64) (source Layer) (scale i64)] (-> void)
+  (copy! target x y source scale shader/IMAGE 0))
+
+; Draw an image, leaving out pixels equal to the key.
+(defn stamp! [(target Layer) (x i64) (y i64) (source Layer) (key u32)] (-> void)
+  (copy! target x y source 1 shader/STAMP key))
+
+(defn text! [(target Layer) (x i64) (y i64) (text (slice u8)) (color u32)] (-> void)
+  (let [canvas (state)
+        start (.text canvas)
+        length (len text)
+        base (+ TEXT-OFFSET (cast u64 start))]
+    (if (> length (- TEXT-BYTES start))
+        (set! (.overflow canvas) true)
+        (match (add! target x y (* length (cast i64 shader/CELL-WIDTH)) (cast i64 shader/CELL-HEIGHT)
+                     shader/TEXT (display/pixel-color color))
+          (None [] (do))
+          (Some [entry]
+            (for [i (range 0 length)]
+              (primitive/volatile-store! (index (cast (ptr u8) (+ (.memory canvas) base)) i) (get text i)))
+            (set! (.source entry)
+                  (+ (if (= (.address canvas) 0) (.memory canvas) (.address canvas)) base))
+            (set! (.text canvas) (+ start length)))))))
+
+; The CPU renderer.
+(defn run-command! [(entry Command)] (-> void)
+  (let [target (cast (ptr u32) (.target entry))
+        source (cast (ptr u32) (.source entry))
+        kind (.kind entry)
+        width (cast i64 (.width entry))]
+    (for [row (range 0 (cast i64 (.height entry)))]
+      (let [out (index target (* row (cast i64 (.pitch entry))))
+            y (+ (cast u32 row) (.skip-y entry))]
+        (cond
+          (= kind shader/FILL)
+            (for [column (range 0 width)] (store! (index out column) (.color entry)))
+          (= kind shader/TEXT)
+            (for [column (range 0 width)]
+              (let [x (+ (cast u32 column) (.skip-x entry))
+                    character (load (index (cast (ptr u8) source) (cast i64 (shader/text-cell x))))
+                    glyph (load (index (cast (ptr u64) (.font entry)) (cast i64 (& character 127))))]
+                (when (!= (shader/covers glyph x y) 0)
+                  (store! (index out column) (.color entry)))))
+          :else
+            (for [column (range 0 width)]
+              (let [x (+ (cast u32 column) (.skip-x entry))
+                    sample (primitive/volatile-load u32
+                             (index source (cast i64 (shader/source-index x y (.source-pitch entry) (.scale entry)))))]
+                (when (or (= kind shader/IMAGE) (!= sample (.color entry)))
+                  (store! (index out column)
+                          (if (= (.rgb entry) 0) sample (display/pixel-color sample)))))))))))
+
+(defn run-list! [] (-> void)
+  (let [canvas (state)]
+    (for [i (range 0 (.count canvas))]
+      (run-command! (load (command (.memory canvas) i))))))
+
+; A refused or late frame returns drawing to the CPU for good.
+(defn frame-ready? [] (-> bool)
+  (if (not (accelerated?))
+      (display/frame-ready?)
+      (let [progress (call-ptr (.poll (field (state) device)))]
+        (when (= progress FAILED) (use-cpu!))
+        (!= progress WAITING))))
+
+; Draw and show what was recorded. False means it was not shown.
+(defn finish! [] (-> bool)
+  (let [canvas (state)]
+    (cond (.overflow canvas)
+            (do (debug/note! "Frame not drawn: too many drawing commands") false)
+          (accelerated?)
+            (if (call-ptr (.submit (field canvas device)) (cast u32 (.count canvas)))
+                true
+                (do (use-cpu!) false))
+          :else (do (run-list!) (display/flip!)))))
+
+; Draw one of everything, with clipping on each side, into an 80 by 60 layer.
+(defn draw-fixture! [(target Layer) (source Layer)] (-> void)
+  (fill! target 0 0 80 60 0x00102030)
+  (fill! target -5 -5 12 12 0x00ff0000)
+  (fill! target 70 50 40 40 0x0000ff00)
+  (text! target 3 10 "Az09-" 0x00ffffff)
+  (text! target -9 26 "CLIP" 0x00ffee00)
+  (text! target 60 52 "EDGE" 0x000000ff)
+  (image! target 40 20 source 2)
+  (stamp! target 20 40 source 3)
+  (stamp! target -2 56 source 5))
+
+(defn write-fixture-source! [(pixels u64)] (-> void)
+  (for [i (range 0 64)]
+    (primitive/volatile-store! (index (cast (ptr u32) pixels) i) (cast u32 (% i 7)))))
+
+(defn verify! [] (-> bool)
+  (let [memory (.memory (state))
+        address (.address (state))
+        target (cast u64 (primitive/alloc-static (array u32 4800)))
+        source (cast u64 (primitive/alloc-static (array u32 64)))
+        pixels (cast (ptr u32) target)
+        layer (Layer :pixels target :device 0 :pitch 80 :width 80 :height 60 :rgb false)
+        image (Layer :pixels source :device 0 :pitch 8 :width 8 :height 8 :rgb false)
+        ink (display/pixel-color 0x00ffffff)
+        paper (display/pixel-color 0x00102030)]
+    (record-on! (cast u64 (primitive/alloc-static (array u64 4096))) 0)
+    (write-fixture-source! source)
+    (draw-fixture! layer image)
+    (run-list!)
+    (let [valid (and (= (recorded) 9)
+                     (= (load pixels) (display/pixel-color 0x00ff0000))
+                     (= (load (index pixels (+ (* 6 80) 6))) (display/pixel-color 0x00ff0000))
+                     (= (load (index pixels (+ (* 7 80) 6))) paper)
+                     ; 'A' starts 0 1 1 1 0, then 1 0 0 0 1.
+                     (= (load (index pixels (+ (* 10 80) 3))) paper)
+                     (= (load (index pixels (+ (* 10 80) 5))) ink)
+                     (= (load (index pixels (+ (* 12 80) 3))) ink)
+                     (= (load (index pixels (+ (* 12 80) 5))) paper)
+                     ; Image pixel (1, 1) is 9 % 7, and covers two by two.
+                     (= (load (index pixels (+ (* 22 80) 42))) 2)
+                     (= (load (index pixels (+ (* 23 80) 43))) 2)
+                     ; The stamp leaves out 3.
+                     (= (load (index pixels (+ (* 40 80) 22))) 2)
+                     (= (load (index pixels (+ (* 40 80) 23))) paper))]
+      (when (!= memory 0) (record-on! memory address))
+      valid)))

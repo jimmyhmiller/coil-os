@@ -1,0 +1,15 @@
+(module gfx-paint-kernel)
+(import "gfx-paint-shader" :as shader)
+
+; The host build links these into the AMDGPU entry in tools/shaders/paint.ll,
+; which does the memory access.
+(export-c [text-cell :as "coil_text_cell"]
+          [covers :as "coil_covers"]
+          [source-index :as "coil_source_index"])
+
+(defn text-cell :inline (Always) [(x u32)] (-> u32) (shader/text-cell x))
+
+(defn covers :inline (Always) [(glyph u64) (x u32) (y u32)] (-> u32) (shader/covers glyph x y))
+
+(defn source-index :inline (Always) [(x u32) (y u32) (pitch u32) (scale u32)] (-> u32)
+  (shader/source-index x y pitch scale))
