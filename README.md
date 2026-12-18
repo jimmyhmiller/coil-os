@@ -144,6 +144,10 @@ Magic Keyboard over Bluetooth Classic HID. Put the device in pairing mode when
 prompted. `bt-setup` starts the same search from the serial terminal. Bonds
 are ephemeral.
 
+A failed pairing prints the step that stopped it. The pointer updates once per
+redraw; `frame` times one. QEMU's default Bochs display redraws far more slowly
+than a UEFI framebuffer, so judge pointer motion on the latter.
+
 To test with the real adapter in QEMU on the Framework, add
 `-device qemu-xhci,id=bt -device usb-host,bus=bt.0,vendorid=0x0e8d,productid=0x0717`.
 Do not pass the adapter's PCI controller to a guest: it stays unusable until
