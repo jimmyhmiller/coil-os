@@ -89,14 +89,14 @@
 
 (defn discard-tracked! [(rings (ptr Rings)) (source u64)] (-> void)
   (when (!= source 0)
-    (for i (range 0 TRACKED-TRANSFERS)
+    (for [i (range 0 TRACKED-TRANSFERS)]
       (let [entry (tracked-entry rings i)]
         (when (= (.source entry) source)
           (set! (.source entry) 0))))))
 
 (defn defer-transfer! [(rings (ptr Rings)) (source u64) (result u32)
                        (residual u32)] (-> void)
-  (for i (range 0 TRACKED-TRANSFERS)
+  (for [i (range 0 TRACKED-TRANSFERS)]
     (let [entry (tracked-entry rings i)]
       (when (= (.source entry) source)
         (set! (.result entry) result)
@@ -110,7 +110,7 @@
                              (other u64)] (-> u32)
   (block :done
     (when (= wanted 32)
-      (for i (range 0 TRACKED-TRANSFERS)
+      (for [i (range 0 TRACKED-TRANSFERS)]
         (let [entry (tracked-entry rings i)
               match (completion-source 32 wanted (.source entry) source other)]
           (when (and (!= match 0) (!= (.result entry) 0))
@@ -118,7 +118,7 @@
               (set! (.last-residual rings) (.residual entry))
               (set! (.source entry) 0)
               (return-from :done (| result (if (= match 2) 0x10000 0))))))))
-    (for i (range 0 TRB-COUNT)
+    (for [i (range 0 TRB-COUNT)]
       (let [entry (+ (.event rings) (* (.next-event rings) 16))
             control (read32 (+ entry 12))]
         (when (!= (& control 1) (.event-cycle rings)) (return-from :done 0))
@@ -172,7 +172,7 @@
 
 (defn check-command-ring! [(rings (ptr Rings)) (count i64)] (-> bool)
   (block :result
-    (for i (range 0 count)
+    (for [i (range 0 count)]
       (when (!= (>> (command! rings 0 0x5c00) 8) 1)
         (return-from :result false)))
     true))
@@ -252,7 +252,7 @@
                             (bytes u64)
                             (length u32)] (-> u64)
   (block :result
-    (for i (range 0 TRACKED-TRANSFERS)
+    (for [i (range 0 TRACKED-TRANSFERS)]
       (let [entry (tracked-entry rings i)]
         (when (= (.source entry) 0)
           (set! (.result entry) 0)

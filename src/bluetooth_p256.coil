@@ -3,11 +3,11 @@
 
 (export public-key! shared-secret! verify?)
 
-(extern curve :cc (cc/NativeCc/C) :as "uECC_secp256r1" [] (-> (ptr u8)))
+(extern curve :cc (cc/NativeCc::C) :as "uECC_secp256r1" [] (-> (ptr u8)))
 
 (extern compute
         :cc
-        (cc/NativeCc/C)
+        (cc/NativeCc::C)
         :as
         "uECC_compute_public_key"
         [(ptr u8) (ptr u8) (ptr u8)]
@@ -15,7 +15,7 @@
 
 (extern valid
         :cc
-        (cc/NativeCc/C)
+        (cc/NativeCc::C)
         :as
         "uECC_valid_public_key"
         [(ptr u8) (ptr u8)]
@@ -23,7 +23,7 @@
 
 (extern shared
         :cc
-        (cc/NativeCc/C)
+        (cc/NativeCc::C)
         :as
         "uECC_shared_secret"
         [(ptr u8) (ptr u8) (ptr u8) (ptr u8)]

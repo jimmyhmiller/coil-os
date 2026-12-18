@@ -7,7 +7,7 @@
 
 (defn le [(bytes (slice u8)) (offset i64) (length i64)] (-> u64)
   (let [(mut result) (: 0 u64)]
-    (for i (range 0 length)
+    (for [i (range 0 length)]
       (set! result
             (| result
                (<< (cast u64 (get bytes (+ offset i)))
@@ -16,7 +16,7 @@
 
 (defn checksum [(bytes (slice u8)) (first i64) (end i64)] (-> u16)
   (let [(mut result) (: 0 u16)]
-    (for i (range first end) (set! result (+ result (cast u16 (get bytes i)))))
+    (for [i (range first end)] (set! result (+ result (cast u16 (get bytes i)))))
     result))
 
 (defn find-ip [(bytes (slice u8)) (die u16) (hardware u16) (instance u8)]
@@ -54,7 +54,7 @@
             (return-from :result (None)))
           (let [count (cast i64 (le bytes (+ at 2) 2))
                 (mut offset) (+ at 4)]
-            (for i (range 0 count)
+            (for [i (range 0 count)]
               (when (> (+ offset 8) end) (return-from :result (None)))
               (let [size (* stride (cast i64 (get bytes (+ offset 3))))
                     data (+ offset 8)]

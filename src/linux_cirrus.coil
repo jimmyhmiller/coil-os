@@ -7,7 +7,7 @@
 
 (extern open-device
         :cc
-        (cc/NativeCc/C)
+        (cc/NativeCc::C)
         :as
         "coil_linux_cirrus_open"
         [u32 u32 u32 u32]
@@ -15,7 +15,7 @@
 
 (extern show-page
         :cc
-        (cc/NativeCc/C)
+        (cc/NativeCc::C)
         :as
         "coil_linux_cirrus_show"
         [u32]
@@ -23,7 +23,7 @@
 
 (extern fill-page
         :cc
-        (cc/NativeCc/C)
+        (cc/NativeCc::C)
         :as
         "coil_linux_cirrus_fill"
         [u32 u32 u32 u32 u32 u32]

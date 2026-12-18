@@ -8,7 +8,7 @@
   (block :result
     (when (or (< offset 2) (> (+ offset 6) (len event)))
       (return-from :result false))
-    (for i (range 0 6)
+    (for [i (range 0 6)]
       (when (!= (get event (+ offset i)) (cast u8 (>> peer (cast u64 (* i 8)))))
         (return-from :result false)))
     true))
@@ -88,7 +88,7 @@
 
 (defn advertised-keyboard-name? [(eir (slice u8))] (-> bool)
   (block :result
-    (for name MAGIC-KEYBOARD-NAMES
+    (for [name MAGIC-KEYBOARD-NAMES]
       (when (wire/advertisement-name? eir name) (return-from :result true)))
     false))
 
@@ -102,7 +102,7 @@
       (when (not (or (advertised-keyboard-name? eir)
                      (apple-keyboard-id? eir)))
         (return-from :result 0))
-      (for i (range 0 6)
+      (for [i (range 0 6)]
         (set! address (| address (<< (cast u64 (get event (+ i 3))) (cast u64 (* i 8))))))
       (if (= address 0) 0 (| address 0x2000000000000)))))
 
@@ -127,7 +127,7 @@
           (when (or (> mode 2) (= (& (get event class) 0x40) 0)
                     (!= (& (get event (+ class 1)) 0x1f) 5))
             (return-from :result (None)))
-          (for i (range 0 6)
+          (for [i (range 0 6)]
             (set! address (| address (<< (cast u64 (get event (+ start i))) (cast u64 (* i 8))))))
           (when (!= address 0)
             (return-from :result
@@ -140,7 +140,7 @@
     (when (not (and (= (len event) 257) (= (get event 0) 7) (= (get event 1) 255)
                     (= (get event 2) 0) (peer-matches? event 3 peer)))
       (return-from :result false))
-    (for name MAGIC-KEYBOARD-NAMES
+    (for [name MAGIC-KEYBOARD-NAMES]
       (let [length (len name)]
         (when (and (= (get event (+ 9 length)) 0)
                    (= (slice::new (index (slice::data event) 9) length) name))
@@ -162,8 +162,8 @@
         name "Magic Keyboard with Touch ID and Numeric Keypad"]
     (store! out (: 7 u8))
     (store! (index out 1) (: 255 u8))
-    (for i (range 0 6) (store! (index out (+ i 3)) (get inquiry (+ i 17))))
-    (for i (range 0 (len name)) (store! (index out (+ i 9)) (get name i)))
+    (for [i (range 0 6)] (store! (index out (+ i 3)) (get inquiry (+ i 17))))
+    (for [i (range 0 (len name))] (store! (index out (+ i 9)) (get name i)))
     (and (match (inquiry-name-probe inquiry 0) (None [] true) (_ false))
          (match (inquiry-name-probe inquiry 1)
            (Some [probe]

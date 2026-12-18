@@ -21,9 +21,9 @@
 
 (defn stage! [(page u64) (code (slice u8))] (-> void)
   (let [out (cast (ptr u8) page)]
-    (for i (range 0 (len code))
+    (for [i (range 0 (len code))]
       (store! (index out i) (get code i)))
-    (for i (range (len code) 4096)
+    (for [i (range (len code) 4096)]
       (store! (index out i) (: 0xcc u8)))))
 
 ; Installation and calls are serialized by the kernel's main loop.
@@ -69,4 +69,4 @@
   (let [entry (.entry (active))]
     (if (= entry 0)
         (None)
-        (Some (call-ptr (cast (fnptr (cc/NativeCc/C) [u64] u64) (cast (ptr u8) entry)) argument)))))
+        (Some (call-ptr (cast (fnptr (cc/NativeCc::C) [u64] u64) (cast (ptr u8) entry)) argument)))))

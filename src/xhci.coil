@@ -134,7 +134,7 @@
             device (field state keyboard)]
         (when (not (.running device)) (return-from :result (None)))
         (when (= (.presses state) 0) (pump-input! state))
-        (for index (range 0 6)
+        (for [index (range 0 6)]
           (let [mask (<< (: 1 u8) (cast u8 index))]
             (when (!= (& (.presses state) mask) 0)
               (let [usage
@@ -143,7 +143,7 @@
                 (set! (.presses state) (^ (.presses state) mask))
                 (when (= (.presses state) 0)
                   (queue-input! (field state rings) device 8))
-                (return-from :result (Some (input/Event/Key usage modifiers)))))))
+                (return-from :result (Some (input/Event::Key usage modifiers)))))))
         (None))))
 
 (defn signed-byte [(value u32)] (-> i64)
@@ -157,7 +157,7 @@
     (if (.mouse-report state)
         (let [bytes (.bytes device)
               event
-                (input/Event/Pointer (signed-byte (byte-at bytes 1))
+                (input/Event::Pointer (signed-byte (byte-at bytes 1))
                                (signed-byte (byte-at bytes 2))
                                (cast u8 (& (byte-at bytes 0) 7)))]
           (set! (.mouse-report state) false)
@@ -218,7 +218,7 @@
 (defn claim! [(base u64) (caps u32) (bytes u64)] (-> bool)
   (let [(mut offset) (* (cast u64 (>> caps 16)) 4)]
     (block :result
-      (for attempt (range 0 256)
+      (for [attempt (range 0 256)]
         (when (= offset 0) (return-from :result true))
         (when (not (controller-span? base bytes offset 4)) (return-from :result false))
         (let [reg (+ base offset)
@@ -249,7 +249,7 @@
 
 (defn power-ports! [(op u64) (count u32)] (-> void)
   (let [(mut changed) false]
-    (for i (range 0 (cast i64 count))
+    (for [i (range 0 (cast i64 count))]
       (let [port (+ op 0x400 (* (cast u64 i) 16))
             status (read32 port)]
         (when (and (!= status 0xffffffff) (= (& status 0x200) 0))
@@ -282,7 +282,7 @@
 
 (defn clear! [(dma u64)] (-> void)
   (let [start (cast (ptr u64) dma)]
-    (for i (range 0 (* PAGES 512))
+    (for [i (range 0 (* PAGES 512))]
       (primitive/volatile-store! (index start i) (: 0 u64)))))
 
 (defn request-descriptor! [(rings (ptr Rings))
@@ -374,7 +374,7 @@
   (block :result
     ; Each descriptor read consumes three TRBs. Cross the Link TRB inside a
     ; transfer and require all completions to match their status TRBs.
-    (for i (range 0 86)
+    (for [i (range 0 86)]
       (when (not (and (request-descriptor! rings slot control bytes 2 9)
                       (= (& (read32 bytes) 0xffff) 0x0209)))
         (return-from :result false)))
@@ -582,7 +582,7 @@
 
 (defn first-connected-port [(op u64) (maximum u32)] (-> u32)
   (block :found
-    (for i (range 0 (cast i64 maximum))
+    (for [i (range 0 (cast i64 maximum))]
       (let [portsc (+ op 0x400 (* (cast u64 i) 16))]
         (when (!= (& (read32 portsc) 1) 0)
           (return-from :found (+ (cast u32 i) 1)))))
@@ -708,7 +708,7 @@
   (block :result
     (let [slots (& (read32 (+ op 0x38)) 0xff)
           dcbaa (cast (ptr u64) dma)]
-      (for i (range 1 (+ (cast i64 slots) 1))
+      (for [i (range 1 (+ (cast i64 slots) 1))]
         (let [context (primitive/volatile-load u64 (index dcbaa i))]
           (when (and (!= context 0) (= (& (>> (read32 (+ context 4)) 16) 255) port))
             (return-from :result true)))))
@@ -734,14 +734,14 @@
           (mut status) "MediaTek Bluetooth adapter was not found"]
       ; The known board topology is a hint. Never reset a port with an
       ; assigned slot, including wired input already running on this xHCI.
-      (for i (range 0 (+ (cast i64 maximum) 1))
+      (for [i (range 0 (+ (cast i64 maximum) 1))]
         (let [port (if (= i 0) preferred (cast u32 i))]
           (when (or (= port 0) (> port maximum)
                     (and (!= i 0) (= port preferred))
                     (assigned-root-port? dma op port)
                     (= (& (read32 (+ op 0x400 (* (cast u64 (- port 1)) 16))) 1) 0))
             (continue))
-          (for word (range 0 (* 7 512))
+          (for [word (range 0 (* 7 512))]
             (primitive/volatile-store! (index start word) (: 0 u64)))
           (set! status (describe-device! rings base op dma port usb-id 0 peer workspace slot))
           (when (not (retry-bluetooth-port? status))
@@ -760,7 +760,7 @@
       (let [maximum (>> (read32 (+ base 4)) 24)
             slots (& (read32 (+ base 4)) 0xff)
             (mut adopted) (: 0 u64)]
-        (for i (range 0 (cast i64 maximum))
+        (for [i (range 0 (cast i64 maximum))]
           (when (or (>= adopted (cast u64 slots)) (= adopted 2)) (break))
           (let [port (+ (cast u32 i) 1)
                 portsc (+ op 0x400 (* (cast u64 i) 16))]
@@ -768,7 +768,7 @@
               (let [workspace (+ dma (* adopted 28672))
                     start (cast (ptr u64) (+ workspace INPUT-CONTEXT-OFFSET))
                     (mut slot) (: 0 u32)]
-                (for word (range 0 (* 7 512))
+                (for [word (range 0 (* 7 512))]
                   (primitive/volatile-store! (index start word) (: 0 u64)))
                 (if (= (describe-device! rings
                                          base
@@ -823,7 +823,7 @@
       (clear! dma)
       (when (> scratchpads 0)
         (write64! dma scratch-list)
-        (for i (range 0 (cast i64 scratchpads))
+        (for [i (range 0 (cast i64 scratchpads))]
           (let [page (cast u64 i)]
             (write64! (+ scratch-list (* page 8))
                       (+ scratch-list (* (+ page 1) 4096))))))
@@ -948,7 +948,7 @@
       (return-from :result 0))
     (let [pages (+ (/ (- bytes 1) 4096) 1)
           direct (paging/writable-identity? base)]
-      (for i (range 0 (cast i64 pages))
+      (for [i (range 0 (cast i64 pages))]
         (let [address (+ base (* (cast u64 i) 4096))]
           (when (if direct (not (paging/writable-identity? address)) (paging/mapped? address))
             (return-from :result 0))))

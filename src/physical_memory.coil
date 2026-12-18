@@ -36,7 +36,7 @@
 
 (defn remove-free! [(state (ptr Pool)) (position i64)] (-> void)
   (let [next (- (.count state) 1)]
-    (for i (range position next)
+    (for [i (range position next)]
       (store! (free-at state i) (load (free-at state (+ i 1)))))
     (set! (.count state) next)))
 
@@ -83,7 +83,7 @@
                   (!= (% size stride) 0)
                   (> size 1048576))
           (return-from :result false))
-        (for i (range 0 (cast i64 (/ size stride)))
+        (for [i (range 0 (cast i64 (/ size stride)))]
           (let [address (+ (cast u64 map) (* (cast u64 i) stride))
                 kind (load (cast (ptr u32) address))]
             ; Keep loader, boot services, runtime, ACPI and device ranges reserved.
@@ -110,7 +110,7 @@
   (block :result
     (let [state (pool)]
       (when (not (.ready state)) (return-from :result false))
-      (for i (range 0 (.descriptor-count state))
+      (for [i (range 0 (.descriptor-count state))]
         (let [descriptor (+ (.descriptor-map state) (* (cast u64 i) (.descriptor-stride state)))
               base (load (cast (ptr u64) (+ descriptor 8)))
               pages (load (cast (ptr u64) (+ descriptor 24)))]
@@ -134,7 +134,7 @@
     (let [(mut next) covered]
       (while (< next end)
         (let [start next]
-          (for i (range 0 (.descriptor-count state))
+          (for [i (range 0 (.descriptor-count state))]
             (let [extent (device-descriptor state i)]
               (when (and (<= (.base extent) next) (> (.end extent) next))
                 (set! next (.end extent)))))
@@ -150,7 +150,7 @@
                 (>= address ceiling) (> bytes (- ceiling address))
                 (= alignment 0) (> alignment TOP) (!= (& alignment mask) 0))
         (return-from :result 0))
-      (for i (range 0 (.descriptor-count state))
+      (for [i (range 0 (.descriptor-count state))]
         (let [extent (device-descriptor state i)
               base (.base extent)
               end (.end extent)
@@ -171,7 +171,7 @@
 
 (defn empty-allocation [(state (ptr Pool))] (-> i64)
   (block :result
-    (for i (range 0 ALLOCATION-CAPACITY)
+    (for [i (range 0 ALLOCATION-CAPACITY)]
       (when (= (.base (allocated-at state i)) 0) (return-from :result i)))
     -1))
 
@@ -202,7 +202,7 @@
                 (!= (& alignment (- alignment 1)) 0))
         (return-from :result 0))
       (let [bytes (* pages PAGE)]
-        (for i (range 0 (.count state))
+        (for [i (range 0 (.count state))]
           (let [region (free-at state i)
                 low (.base region)
                 high (.end region)
@@ -229,7 +229,7 @@
   (block :result
     (let [state (pool)]
       (when (or (not (.ready state)) (= base 0)) (return-from :result false))
-      (for i (range 0 ALLOCATION-CAPACITY)
+      (for [i (range 0 ALLOCATION-CAPACITY)]
         (let [record (allocated-at state i)]
           (when (= (.base record) base)
             (when (not (insert-free! state base (.end record)))

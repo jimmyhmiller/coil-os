@@ -72,7 +72,7 @@
     (when (or (= bytes 0) (> bytes aperture-size)
               (= alignment 0) (> start (- 0xffffffffffffffff (- alignment 1))) (!= (& alignment (- alignment 1)) 0))
       (return-from :result (None)))
-    (for region reserved
+    (for [region reserved]
       (when (or (> (.offset region) aperture-size)
                 (> (.size region) (- aperture-size (.offset region))))
         (return-from :result (None))))
@@ -82,7 +82,7 @@
       (while (<= candidate last)
         (let [end (+ candidate bytes)
               (mut after) candidate]
-          (for region reserved
+          (for [region reserved]
             (let [start (.offset region) size (.size region) top (+ start size)]
               (when (and (> size 0) (< start end) (> top after))
                 (set! after top))))

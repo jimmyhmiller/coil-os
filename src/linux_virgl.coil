@@ -8,7 +8,7 @@
 
 (extern open-device
         :cc
-        (cc/NativeCc/C)
+        (cc/NativeCc::C)
         :as
         "coil_linux_virgl_open"
         [u32 u32 u32 u64 u16]
@@ -16,13 +16,13 @@
 
 (extern clear-target
         :cc
-        (cc/NativeCc/C)
+        (cc/NativeCc::C)
         :as
         "coil_linux_virgl_clear"
         [u32]
         (-> u32))
 
-(extern sample :cc (cc/NativeCc/C) :as "coil_linux_virgl_sample" [] (-> u32))
+(extern sample :cc (cc/NativeCc::C) :as "coil_linux_virgl_sample" [] (-> u32))
 
 (const OK (: 0x1100 u32))
 
@@ -54,12 +54,12 @@
 
 (extern triangle!
         :cc
-        (cc/NativeCc/C)
+        (cc/NativeCc::C)
         :as
         "coil_linux_virgl_triangle"
         []
         (-> u32))
 
-(extern pixel :cc (cc/NativeCc/C) :as "coil_linux_virgl_pixel" [u32] (-> u32))
+(extern pixel :cc (cc/NativeCc::C) :as "coil_linux_virgl_pixel" [u32] (-> u32))
 
-(extern cube! :cc (cc/NativeCc/C) :as "coil_linux_virgl_cube" [] (-> u32))
+(extern cube! :cc (cc/NativeCc::C) :as "coil_linux_virgl_cube" [] (-> u32))

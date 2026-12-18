@@ -25,9 +25,9 @@
         in8
         in32)
 
-(defcc port-write :params [rdx rax] :clobber [] :lower (cc/Lowering/Shim))
+(defcc port-write :params [rdx rax] :clobber [] :lower (cc/Lowering::Shim))
 
-(defcc port-read :params [rdx] :ret rax :clobber [rax] :lower (cc/Lowering/Shim))
+(defcc port-read :params [rdx] :ret rax :clobber [rax] :lower (cc/Lowering::Shim))
 
 (defn out32! :cc port-write :inline (Always) [(port u16) (value u32)] (-> void)
   (primitive/machine-code (X86_64) 0xef))  ; out dx, eax
@@ -74,7 +74,7 @@
   (out8! 0xe9 byte))
 
 (defn text! [(message (slice u8))] (-> void)
-  (for byte message (debug! byte)))
+  (for [byte message] (debug! byte)))
 
 (defn hex! [(value u32) (digits i64)] (-> void)
   (let [(mut remaining) digits]
@@ -141,13 +141,13 @@
 (defn find! [(wanted u32) (by-class bool) (first u32) (address (ptr Address))] (-> bool)
   (block :found
     (let [first-bus (cast i64 (>> first 8))]
-      (for bus-number (range first-bus 256)
-        (for slot-number (range (if (= bus-number first-bus) (cast i64 (& (>> first 3) 31)) 0) 32)
+      (for [bus-number (range first-bus 256)]
+        (for [slot-number (range (if (= bus-number first-bus) (cast i64 (& (>> first 3) 31)) 0) 32)]
           (let [bus (cast u32 bus-number)
                 slot (cast u32 slot-number)
                 id (config-read bus slot 0 0)]
             (when (present? id)
-              (for number (range 0 (function-count bus slot))
+              (for [number (range 0 (function-count bus slot))]
                 (let [function (cast u32 number)
                       function-id
                         (if (= function 0) id (config-read bus slot function 0))]
@@ -178,14 +178,14 @@
     (find! wanted true (+ current 1) address)))
 
 (defn report-devices! [] (-> void)
-  (for bus-number (range 0 256)
-    (for device-number (range 0 32)
+  (for [bus-number (range 0 256)]
+    (for [device-number (range 0 32)]
       (let [bus (cast u32 bus-number)
             device (cast u32 device-number)
             id (config-read bus device 0 0)]
         (when (present? id)
           (report-function! bus device 0 id)
-          (for function-number (range 1 (function-count bus device))
+          (for [function-number (range 1 (function-count bus device))]
             (let [function (cast u32 function-number)
                   function-id (config-read bus device function 0)]
               (when (present? function-id)
@@ -213,7 +213,7 @@
   (-> void)
   (block :done
     (when (or (= base 0) (= length 0)) (return-from :done (do)))
-    (for i (range 0 64)
+    (for [i (range 0 64)]
       (let [record (bar-record i)]
         (when (or (= (.id record) 0)
                   (and (= (.id record) id)
@@ -230,7 +230,7 @@
 (defn firmware-bar-size [(address Address) (number u32) (base u64)] (-> u64)
   (let [id (read-config address 0)]
     (block :found
-      (for i (range 0 64)
+      (for [i (range 0 64)]
         (let [record (bar-record i)]
           (when (and (= (.id record) id)
                      (= (.number record) number)
@@ -251,7 +251,7 @@
   (block :result
     (when (or (> number 5) (= base 0)) (return-from :result 0))
     (let [(mut offset) (: 0x100 u32)]
-      (for visited (range 0 960)
+      (for [visited (range 0 960)]
         (when (or (< offset 0x100) (> offset 0xffc) (!= (& offset 3) 0)) (break))
         (let [header (read-config address offset)]
           (when (or (= header 0) (= header 0xffffffff)) (break))
@@ -262,7 +262,7 @@
                   end (if (= next 0) (: 0x1000 u32) next)]
               (when (or (= count 0) (> count 6) (> (+ (+ offset 4) (* count 8)) end))
                 (break))
-              (for i (range 0 (cast i64 count))
+              (for [i (range 0 (cast i64 count))]
                 (let [cap (+ offset 4 (* (cast u32 i) 8))
                       control (read-config address (+ cap 4))]
                   (when (= (& control 7) number)

@@ -27,12 +27,12 @@
     (when (or (< entries 0) (< first 0) (> first entries)
               (= (len addresses) 0) (> (len addresses) (- entries first)))
       (return-from :result false))
-    (for address addresses
+    (for [address addresses]
       (when (or (!= (& address 4095) 0) (>= address 0x100000000000))
         (return-from :result false)))
     ; MTYPE_UC, readable, executable, snooped, system, valid, and optional write.
     (let [flags (if writable (: 0x3000000000077 u64) (: 0x3000000000037 u64))]
-      (for i (range 0 (len addresses))
+      (for [i (range 0 (len addresses))]
         (primitive/volatile-store! (index table (+ first i)) (| (get addresses i) flags))))
     true))
 
@@ -44,7 +44,7 @@
             (> pages (/ (- limit physical) 4096)))
         false
         (do
-          (for page (range 0 (cast i64 pages))
+          (for [page (range 0 (cast i64 pages))]
             (primitive/volatile-store! (index table page)
               (| (+ physical (* (cast u64 page) 4096)) 0x3000000000077)))
           true))))

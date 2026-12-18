@@ -7,13 +7,13 @@
 
 (extern open-display
         :cc
-        (cc/NativeCc/C)
+        (cc/NativeCc::C)
         :as
         "coil_linux_bochs_open"
         [u32 u32 u32 u32 u8]
         (-> (ptr u32)))
 
-(extern show-page :cc (cc/NativeCc/C) :as "coil_linux_bochs_show" [u32] (-> bool))
+(extern show-page :cc (cc/NativeCc::C) :as "coil_linux_bochs_show" [u32] (-> bool))
 
 (const WIDTH 960)
 
@@ -68,8 +68,8 @@
 (defn paint! [(pixels (ptr u32)) (page i64)] (-> void)
   (let [background (if (= page 0) (: 0x00132032 u32) (: 0x002e1b37 u32))
         accent (if (= page 0) (: 0x0045d9b8 u32) (: 0x00ef8e61 u32))]
-    (for y (range 0 HEIGHT)
-      (for x (range 0 WIDTH)
+    (for [y (range 0 HEIGHT)]
+      (for [x (range 0 WIDTH)]
         (let [color
                 (cond (< y 12) accent
                       (and (>= x 72) (< x 888) (>= y 92) (< y 448))

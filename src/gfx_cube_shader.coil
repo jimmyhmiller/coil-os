@@ -9,14 +9,20 @@
 (defn lesser :inline (Always) [(a f32) (b f32)] (-> f32) (if (< a b) a b))
 (defn greater :inline (Always) [(a f32) (b f32)] (-> f32) (if (> a b) a b))
 
+; Build one Span from scalars. A Span per branch leaves a stack slot that the
+; AMDGPU target rejects.
 (defn slab :inline (Always) [(origin f32) (direction f32)] (-> Span)
-  (if (and (> direction (: -0.000001 f32)) (< direction (: 0.000001 f32)))
-      (if (and (>= origin (: -1.0 f32)) (<= origin (: 1.0 f32)))
-          (Span :first (: -1000000.0 f32) :last (: 1000000.0 f32))
-          (Span :first (: 1000000.0 f32) :last (: -1000000.0 f32)))
-      (let [a (/ (- (: -1.0 f32) origin) direction)
-            b (/ (- (: 1.0 f32) origin) direction)]
-        (Span :first (lesser a b) :last (greater a b)))))
+  (let [parallel (and (> direction (: -0.000001 f32)) (< direction (: 0.000001 f32)))
+        inside (and (>= origin (: -1.0 f32)) (<= origin (: 1.0 f32)))
+        a (/ (- (: -1.0 f32) origin) direction)
+        b (/ (- (: 1.0 f32) origin) direction)
+        first (if parallel
+                  (if inside (: -1000000.0 f32) (: 1000000.0 f32))
+                  (lesser a b))
+        last (if parallel
+                 (if inside (: 1000000.0 f32) (: -1000000.0 f32))
+                 (greater a b))]
+    (Span :first first :last last)))
 
 (defn sine [(phase u32)] (-> i32)
   ; Q14 samples of one quadrant, reflected to cover 120 steps per turn.
@@ -66,8 +72,8 @@
 (defn verify! [] (-> bool)
   (let [other (yaw 6)
         (mut differences) 0 (mut side) 0 (mut top) 0 (mut front) 0 (mut background) 0]
-    (for y (range 0 96)
-      (for x (range 0 128)
+    (for [y (range 0 96)]
+      (for [x (range 0 128)]
         (when (!= (pixel (cast u32 x) (cast u32 y))
                   (pixel-view (cast u32 x) (cast u32 y) other))
           (set! differences (+ differences 1)))

@@ -43,7 +43,7 @@
       (do
         (serial/text! "GPU readback verified: 4096 pixels, BGRA word 0x")
         (let [sample (virgl/sample)]
-          (for i (range 0 4)
+          (for [i (range 0 4)]
             (let [shift (cast u32 (* (- 3 i) 8))]
               (serial/hex! (cast u8 (>> sample shift)))))))
       (do
@@ -70,22 +70,22 @@
     (debug/record! "Checking Radeon firmware readiness")
     (desktop/show-native-progress! "Checking Radeon firmware readiness")
     (match (native-gfx/wait-firmware! window size 100)
-      (native-cp/FirmwareState/Ready [] (do))
-      (native-cp/FirmwareState/Busy [] (return-from :result "Radeon command processor stayed busy after wake"))
-      (native-cp/FirmwareState/Unreadable [] (return-from :result "Radeon firmware status is unreadable"))
-      (native-cp/FirmwareState/Absent []
+      (native-cp/FirmwareState::Ready [] (do))
+      (native-cp/FirmwareState::Busy [] (return-from :result "Radeon command processor stayed busy after wake"))
+      (native-cp/FirmwareState::Unreadable [] (return-from :result "Radeon firmware status is unreadable"))
+      (native-cp/FirmwareState::Absent []
         (debug/note! "PSP firmware upload")
         (desktop/show-native-progress! "Uploading Radeon firmware through the PSP")
         (match (native-psp/probe-result! window size reserved bar bar-size true)
-          (native-psp/ProbeResult/Status [status] (return-from :result status))
-          (native-psp/ProbeResult/Uploaded []
+          (native-psp/ProbeResult::Status [status] (return-from :result status))
+          (native-psp/ProbeResult::Uploaded []
             (debug/note! "PSP accepted firmware and autoload")
             (serial/text! "Native PSP completed the GFX firmware upload\n")
             (let [imu-status (native-gfx/enable-imu! window size)]
               (when (!= imu-status "") (return-from :result imu-status)))
             (debug/note! "SMU enabled the graphics IMU")
             (match (native-gfx/wait-firmware! window size 1000)
-              (native-cp/FirmwareState/Ready [] (do))
+              (native-cp/FirmwareState::Ready [] (do))
               (_ (return-from :result (native-gfx/firmware-diagnostic! window size))))))))
     (debug/record! "Initializing Radeon VM hubs and graphics queue")
     (desktop/show-native-progress! "Initializing Radeon VM hubs and graphics queue")
@@ -127,7 +127,7 @@
 
 (defn write-diagnostic-hex! [(out (ptr u8)) (value u64) (width i64)] (-> void)
   (let [digits "0123456789ABCDEF"]
-    (for i (range 0 width)
+    (for [i (range 0 width)]
       (let [digit (& (>> value (cast u64 (* (- width 1 i) 4))) 15)]
         (store! (index out i) (get digits (cast i64 digit)))))))
 
@@ -144,7 +144,7 @@
     (let [(mut buffer) (zeroed (array u8 123))
           bytes (cast (ptr u8) (mut buffer))
           length (/ (len encoded) 2)]
-      (for i (range 0 length)
+      (for [i (range 0 length)]
         (let [high (hex-digit (get encoded (* i 2)))
               low (hex-digit (get encoded (+ (* i 2) 1)))]
           (when (or (< high 0) (< low 0)) (return-from :result false))
@@ -155,7 +155,7 @@
                          (vram u64) (vram-size u64)] (-> (slice u8))
   (let [out (cast (ptr u8) (primitive/alloc-static (array u8 64)))
         template "BAR5 00000000 SIZE 00000000 P BAR0 000000000000 SIZE 00000000"]
-    (for i (range 0 (len template))
+    (for [i (range 0 (len template))]
       (store! (index out i) (get template i)))
     (write-diagnostic-hex! (index out 5) base 8)
     (write-diagnostic-hex! (index out 19) size 8)
@@ -295,7 +295,7 @@
                     (serial/write! (cast u8 byte)))))))
     0))
 
-(defn poll-during-radeon! :cc (cc/NativeCc/C) [] (-> void)
+(defn poll-during-radeon! :cc (cc/NativeCc::C) [] (-> void)
   (desktop/poll!))
 
 (defn run! [(dma u64) (display-ready bool)] (-> never)
@@ -550,7 +550,7 @@
                       (serial/text! ", gateway ")
                       (net/print-ip! (net/gateway-ip network))
                       (serial/text! ", MAC ")
-                      (for i (range 0 6)
+                      (for [i (range 0 6)]
                         (when (> i 0) (serial/write! 58))
                         (serial/hex! (link/mac packet-link i)))
                       (serial/text! "\n"))

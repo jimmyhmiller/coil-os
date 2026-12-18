@@ -80,7 +80,7 @@
 (defn request! [(message (ptr u32)) (argument (ptr u32)) (response (ptr u32))
                  (command u32) (value u32)] (-> u32)
   (block :result
-    (for attempt (range 0 3)
+    (for [attempt (range 0 3)]
       (publish! message argument response command value)
       (let [status (wait-response response)]
         (when (!= status 0xfc) (return-from :result status)))

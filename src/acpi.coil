@@ -9,7 +9,7 @@
 
 (defn le [(address u64) (offset i64) (size i64)] (-> u64)
   (let [(mut value) (: 0 u64)]
-    (for i (range 0 size)
+    (for [i (range 0 size)]
       (set! value
             (| value
                (<< (cast u64 (byte address (+ offset i))) (cast u64 (* i 8))))))
@@ -17,7 +17,7 @@
 
 (defn checksum-ok? [(address u64) (length i64)] (-> bool)
   (let [(mut check) (: 0 u8)]
-    (for i (range 0 length)
+    (for [i (range 0 length)]
       (set! check (+ check (byte address i))))
     (= check 0)))
 
@@ -53,7 +53,7 @@
                 (!= (le root 0 4) 0x54445358)
                 (!= (% (- length 36) 8) 0))
         (return-from :result false))
-      (for i (range 0 (/ (- length 36) 8))
+      (for [i (range 0 (/ (- length 36) 8))]
         (let [table (le root (+ 36 (* i 8)) 8)]
           (when (!= table 0)
             (let [signature (le table 0 4)]
@@ -97,7 +97,7 @@
       (when (= mcfg 0) (return-from :result 0))
       (let [length (cast i64 (le mcfg 4 4))]
         (when (!= (% (- length 44) 16) 0) (return-from :result 0))
-        (for entry (range 0 (/ (- length 44) 16))
+        (for [entry (range 0 (/ (- length 44) 16))]
           (let [at (+ 44 (* entry 16))
                 base (le mcfg at 8)
                 first (cast u32 (byte mcfg (+ at 10)))

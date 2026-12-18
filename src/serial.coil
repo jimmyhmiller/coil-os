@@ -30,7 +30,7 @@
     (when (not (load (active))) (return-from :done (do)))
     ; Serial logging starts before ACPI timers. Bound the I/O probes so a
     ; UART that responds to detection but never drains cannot stall boot.
-    (for i (range 0 65536)
+    (for [i (range 0 65536)]
       (let [status (pci/in8 0x3fd)]
         (when (= status 0xff) (break))
         (when (!= (& status 0x20) 0)
@@ -47,7 +47,7 @@
   (if (ready?) (cast i64 (pci/in8 0x3f8)) -1))
 
 (defn text! [(text (slice u8))] (-> void)
-  (for byte text
+  (for [byte text]
     (when (= byte 10) (write! 13))
     (write! byte)))
 

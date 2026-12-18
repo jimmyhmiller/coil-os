@@ -51,12 +51,12 @@
     (let [(mut fixture) (zeroed Queue)
           state (cast (ptr Queue) (mut fixture))]
       (set! (.head state) 29)
-      (for i (range 0 31)
+      (for [i (range 0 31)]
         (when (not (push! state (Pointer i 0 1) 31))
           (return-from :result false)))
       (when (or (push! state (Key 4 0) 31) (not (push! state (Pointer 0 0 0) 32)))
         (return-from :result false))
-      (for i (range 0 31)
+      (for [i (range 0 31)]
         (match (pop! state)
           (Some [event]
             (match event
@@ -76,12 +76,12 @@
 (const SEARCH-KEYBOARD (: 1000001 u32))
 (const SEARCH-MOUSE (: 1000002 u32))
 
-(defstruct PairingDisplay [(active bool) (show (fnptr (cc/NativeCc/C) [u32] void))])
+(defstruct PairingDisplay [(active bool) (show (fnptr (cc/NativeCc::C) [u32] void))])
 
 (defn pairing-display [] (-> (ptr PairingDisplay))
   (primitive/alloc-static PairingDisplay))
 
-(defn pairing-display! [(show (fnptr (cc/NativeCc/C) [u32] void))] (-> void)
+(defn pairing-display! [(show (fnptr (cc/NativeCc::C) [u32] void))] (-> void)
   (let [display (pairing-display)]
     (set! (.show display) show)
     (set! (.active display) true)))
@@ -90,12 +90,12 @@
   (let [display (pairing-display)]
     (when (.active display) (call-ptr (.show display) passkey))))
 
-(defstruct PairingInput [(registered bool) (service (fnptr (cc/NativeCc/C) [] void))])
+(defstruct PairingInput [(registered bool) (service (fnptr (cc/NativeCc::C) [] void))])
 
 (defn pairing-input [] (-> (ptr PairingInput))
   (primitive/alloc-static PairingInput))
 
-(defn pairing-input! [(service (fnptr (cc/NativeCc/C) [] void))] (-> void)
+(defn pairing-input! [(service (fnptr (cc/NativeCc::C) [] void))] (-> void)
   (let [target (pairing-input)]
     (set! (.service target) service)
     (set! (.registered target) true)))

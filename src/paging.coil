@@ -62,7 +62,7 @@
 (defn executable? [(address u64)] (-> bool)
   (!= (cache-slot address false false true) 8))
 
-(defcc write-cr3 :params [rdx] :clobber [] :lower (cc/Lowering/Shim))
+(defcc write-cr3 :params [rdx] :clobber [] :lower (cc/Lowering::Shim))
 
 (defn set-root! :cc write-cr3 :inline (Always) [(value u64)] (-> void)
   (primitive/machine-code (X86_64) 0x0f 0x22 0xda))

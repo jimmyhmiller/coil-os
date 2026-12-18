@@ -6,12 +6,12 @@
 (export install! service!)
 
 (defstruct Service
-  [(poll (fnptr (cc/NativeCc/C) [] void)) (installed bool) (next u64)])
+  [(poll (fnptr (cc/NativeCc::C) [] void)) (installed bool) (next u64)])
 
 (defn state [] (-> (ptr Service))
   (primitive/alloc-static Service))
 
-(defn install! [(poll (fnptr (cc/NativeCc/C) [] void))] (-> void)
+(defn install! [(poll (fnptr (cc/NativeCc::C) [] void))] (-> void)
   (let [service (state)]
     (set! (.poll service) poll)
     (set! (.next service) (clock/deadline 16))

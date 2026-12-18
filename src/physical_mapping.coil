@@ -31,7 +31,7 @@
 (defn new-table! [] (-> u64)
   (let [page (memory/allocate! 1 PAGE 0x0000800000000000)]
     (when (!= page 0)
-      (for i (range 0 512) (set-entry! page (cast u64 i) 0)))
+      (for [i (range 0 512)] (set-entry! page (cast u64 i) 0)))
     page))
 
 (defn present? [(value u64)] (-> bool)
@@ -51,7 +51,7 @@
   (primitive/alloc-static Root))
 
 (defn copy-table! [(source u64) (destination u64)] (-> void)
-  (for i (range 0 512)
+  (for [i (range 0 512)]
     (let [position (cast u64 i)]
       (set-entry! destination position (get-entry source position)))))
 
@@ -92,7 +92,7 @@
 
 (defn free-subtree! [(table u64) (level u32)] (-> void)
   (when (> level 1)
-    (for i (range 0 512)
+    (for [i (range 0 512)]
       (let [value (get-entry table (cast u64 i))]
         (when (and (present? value) (= (& value 0x80) 0))
           (free-subtree! (& value paging/FRAME-MASK) (- level 1))))))
@@ -100,7 +100,7 @@
 
 (defn pat-index [(pat u64) (memory-type u8)] (-> u64)
   (block :result
-    (for i (range 0 8)
+    (for [i (range 0 8)]
       (when (= (cast u8 (>> pat (cast u64 (* i 8)))) memory-type)
         (return-from :result (cast u64 i))))
     8))
@@ -114,7 +114,7 @@
 (defn uncached-identity-range? [(physical u64) (pages u64)] (-> bool)
   (block :result
     (let [pat (paging/pat)]
-      (for i (range 0 (cast i64 pages))
+      (for [i (range 0 (cast i64 pages))]
         (let [slot (paging/identity-cache-index (+ physical (* (cast u64 i) PAGE)))]
           (when (or (= slot 8) (!= (cast u8 (>> pat (* slot 8))) 0))
             (return-from :result false)))))
@@ -162,7 +162,7 @@
 
 (defn available-slot [(root u64) (lower bool)] (-> u64)
   (block :result
-    (for i (range 0 256)
+    (for [i (range 0 256)]
       (let [slot (+ 256 (& (+ (- ADDRESS-SLOT 256) (cast u64 i)) 255))]
         (when (not (present? (get-entry root slot)))
           (return-from :result slot))))
@@ -170,7 +170,7 @@
     ; The canonical lower range uses PML5 slot 0 on five-level machines,
     ; whereas this directory belongs to slot 511.
     (when lower
-      (for i (range 0 128)
+      (for [i (range 0 128)]
         (let [slot (- 255 (cast u64 i))]
           (when (and (not (present? (get-entry root slot)))
                      (memory/above-firmware-memory? (* slot SLOT-SIZE)))
@@ -183,7 +183,7 @@
 
 (defn slot-in-use? [(slot u64)] (-> bool)
   (block :result
-    (for i (range 0 SLOT-COUNT)
+    (for [i (range 0 SLOT-COUNT)]
       (let [saved (record i)]
         (when (and (!= (.address saved) 0) (= (.slot saved) slot))
           (return-from :result true))))
@@ -191,14 +191,14 @@
 
 (defn empty-subslot [(directory u64)] (-> u64)
   (block :result
-    (for i (range 0 512)
+    (for [i (range 0 512)]
       (when (not (present? (get-entry directory (cast u64 i))))
         (return-from :result (cast u64 i))))
     512))
 
 (defn nested-slot [(root u64)] (-> u64)
   (block :result
-    (for i (range 256 512)
+    (for [i (range 256 512)]
       (let [slot (cast u64 i)
             old (get-entry root slot)
             directory (& old paging/FRAME-MASK)]
@@ -230,7 +230,7 @@
 (defn reserve-record [(physical u64) (pages u64) (cache u64)] (-> (Option (ptr ReservedWindow)))
   (block :result
     (let [(mut free) (: (None) (Option (ptr ReservedWindow)))]
-      (for slot (range 0 RESERVED-WINDOWS)
+      (for [slot (range 0 RESERVED-WINDOWS)]
         (let [saved (reserved-window slot)]
           (cond (= (.address saved) 0) (set! free (Some saved))
                 (and (= physical (.physical saved)) (= pages (.pages saved))
@@ -281,9 +281,9 @@
                 (copy-table! (& old-pdp paging/FRAME-MASK) pd)
                 (let [frame (& old-pdp 0x000fffffc0000000)
                       flags (& old-pdp 0xfff000003fffffff)]
-                  (for i (range 0 512)
+                  (for [i (range 0 512)]
                     (set-entry! pd (cast u64 i) (| (+ frame (* (cast u64 i) HUGE)) flags)))))
-            (for i (range 0 (cast i64 pages))
+            (for [i (range 0 (cast i64 pages))]
               (set-entry! pt (cast u64 i)
                 (| (+ physical (* (cast u64 i) PAGE)) (| 3 (cache-flags cache false)))))
             (set-entry! pd pd-index (| pt 3))
@@ -296,21 +296,21 @@
               (| pdpt (& old-pml4 (^ paging/FRAME-MASK 0xffffffffffffffff))))
             (when five-level
               (set-entry! pml5 0 (| pml4 (& old-lower (^ paging/FRAME-MASK 0xffffffffffffffff)))))
-            (for i (range 0 512)
+            (for [i (range 0 512)]
               (paging/invalidate! (+ address (* (cast u64 i) PAGE))))
             (store! saved (ReservedWindow :physical physical :address address :pages pages :cache cache))
             address))))))
 
 (defn map-route [(address u64)] (-> (slice u8))
   (block :result
-    (for i (range 0 SLOT-COUNT)
+    (for [i (range 0 SLOT-COUNT)]
       (let [saved (record i)]
         (when (and (!= address 0) (= (.address saved) address))
           (return-from :result
             (cond (< (.slot saved) 256) "LOWER ALIAS"
                   (< (.subslot saved) 512) "NESTED ALIAS"
                   :else "UPPER ALIAS")))))
-    (for slot (range 0 RESERVED-WINDOWS)
+    (for [slot (range 0 RESERVED-WINDOWS)]
       (when (and (!= address 0) (= address (.address (reserved-window slot))))
         (return-from :result "RESERVED RAM ALIAS")))
     "FIRMWARE IDENTITY"))
@@ -351,7 +351,7 @@
                 offset (+ prefix (if (= nested 0) 0 (* subslot 0x40000000)))]
             (when (= slot 512)
               (return-from :result (fail-map! "Radeon MMIO no free top-level or nested slot")))
-            (for i (range 0 SLOT-COUNT)
+            (for [i (range 0 SLOT-COUNT)]
               (let [saved (record i)]
                 (when (= (.address saved) 0)
                   (let [directory (new-table!)]
@@ -395,7 +395,7 @@
 (defn unmap! [(address u64)] (-> bool)
   (block :result
     (when (= address 0) (return-from :result false))
-    (for i (range 0 SLOT-COUNT)
+    (for [i (range 0 SLOT-COUNT)]
       (let [saved (record i)]
         (when (= (.address saved) address)
           (let [root (top-directory!)
@@ -413,7 +413,7 @@
 
 (defn verify-slot-search! [] (-> bool)
   (let [root (cast u64 (primitive/alloc-static (array u64 512)))]
-    (for i (range 256 512) (set-entry! root (cast u64 i) 3))
+    (for [i (range 256 512)] (set-entry! root (cast u64 i) 3))
     (let [full (and (= (available-slot root false) 512)
                     (= (available-slot root true) 255))]
       (set-entry! root 260 0x200)

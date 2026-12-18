@@ -5,7 +5,7 @@
 ; Common microcode header from Linux AMDGPU. Every field is little endian.
 (defn le [(bytes (slice u8)) (offset i64) (length i64)] (-> i64)
   (let [(mut result) 0]
-    (for i (range 0 length)
+    (for [i (range 0 length)]
       (set! result (| result (<< (cast i64 (get bytes (+ offset i))) (* i 8)))))
     result))
 
@@ -140,7 +140,7 @@
             (None [] false))
         (= name "rlc")
           (block :result
-            (for kind (: [22 20 21 26 48 25 7 8] (slice u32))
+            (for [kind (: [22 20 21 26 48 25 7 8] (slice u32))]
               (match (rlc-part bytes kind)
                 (Some [_] (do))
                 (None [] (return-from :result false))))

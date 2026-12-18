@@ -16,20 +16,20 @@
 (export RingIo ring-test! NativeRing native-ring-test! clear-state! verify! verify-firmware! discovery-status! embedded-psp-part embedded-psp-toc PSP-FIRMWARE-KINDS firmware-staging-size read-discovery! Discovery preserve-scanout)
 
 (defstruct RingIo
-  [(read (fnptr (cc/NativeCc/C) [(ptr u8) u32] u32))
-   (write (fnptr (cc/NativeCc/C) [(ptr u8) u32 u32] void))
-   (submit (fnptr (cc/NativeCc/C) [(ptr u8) (ptr u32) u32] bool))
-   (delay (fnptr (cc/NativeCc/C) [(ptr u8) u32] void))])
+  [(read (fnptr (cc/NativeCc::C) [(ptr u8) u32] u32))
+   (write (fnptr (cc/NativeCc::C) [(ptr u8) u32 u32] void))
+   (submit (fnptr (cc/NativeCc::C) [(ptr u8) (ptr u32) u32] bool))
+   (delay (fnptr (cc/NativeCc::C) [(ptr u8) u32] void))])
 
 (extern ring-test!
         :cc
-        (cc/NativeCc/C)
+        (cc/NativeCc::C)
         :as
         "coil_linux_gfx11_ring_test"
         [(ptr u8) (ptr RingIo) u32 u32 u32]
         (-> i32))
 
-(extern clear-state! :cc (cc/NativeCc/C) :as "coil_linux_gfx11_clear_state"
+(extern clear-state! :cc (cc/NativeCc::C) :as "coil_linux_gfx11_clear_state"
         [(ptr u32) u32 u32 u32] (-> u32))
 
 (defn verify-clear-state! [] (-> bool)
@@ -54,26 +54,26 @@
 (defstruct NativeRing
   [(mmio (ptr u32)) (first-register u32) (register-words u32) (packets pm4/Ring)])
 
-(defn native-read :cc (cc/NativeCc/C) [(context (ptr u8)) (reg u32)] (-> u32)
+(defn native-read :cc (cc/NativeCc::C) [(context (ptr u8)) (reg u32)] (-> u32)
   (let [state (cast (ptr NativeRing) context)
         first (.first-register state)]
     (if (and (>= reg first) (< (- reg first) (.register-words state)))
         (primitive/volatile-load u32 (index (.mmio state) (cast i64 (- reg first))))
         0xffffffff)))
 
-(defn native-write! :cc (cc/NativeCc/C) [(context (ptr u8)) (reg u32) (value u32)]
+(defn native-write! :cc (cc/NativeCc::C) [(context (ptr u8)) (reg u32) (value u32)]
   (-> void)
   (let [state (cast (ptr NativeRing) context)
         first (.first-register state)]
     (when (and (>= reg first) (< (- reg first) (.register-words state)))
       (primitive/volatile-store! (index (.mmio state) (cast i64 (- reg first))) value))))
 
-(defn native-submit! :cc (cc/NativeCc/C) [(context (ptr u8)) (packet (ptr u32)) (count u32)]
+(defn native-submit! :cc (cc/NativeCc::C) [(context (ptr u8)) (packet (ptr u32)) (count u32)]
   (-> bool)
   (pm4/submit! (field (cast (ptr NativeRing) context) packets)
                (slice::new packet (cast i64 count))))
 
-(defn native-delay! :cc (cc/NativeCc/C) [(context (ptr u8)) (microseconds u32)] (-> void)
+(defn native-delay! :cc (cc/NativeCc::C) [(context (ptr u8)) (microseconds u32)] (-> void)
   (amd-wait/service!)
   (clock/delay-us! microseconds))
 
@@ -102,7 +102,7 @@
             :packets (pm4/Ring :words packets :capacity 512 :producer 0 :retired (None)
                                :consumer (cast (ptr u32) (mut rptr))
                                :producer-writeback (cast (ptr u64) (mut wptr))
-                               :write-pointer (pm4/WritePointer/Doorbell (cast (ptr u64) (mut doorbell)))))]
+                               :write-pointer (pm4/WritePointer::Doorbell (cast (ptr u64) (mut doorbell)))))]
     (and (= (native-ring-test! (mut native) 0 0xc041 2) -22)
          (= doorbell 0)
          ; The fixture has no GPU consumer. The Linux readback must time out.
@@ -118,21 +118,21 @@
            (set! (.producer ring) 0xffffff00)
            (set! rptr 0xffffff00)
            (set! (.write-pointer ring)
-                 (pm4/WritePointer/RegisterPointer (cast (ptr u32) (mut low)) (cast (ptr u32) (mut high))))
+                 (pm4/WritePointer::RegisterPointer (cast (ptr u32) (mut low)) (cast (ptr u32) (mut high))))
            (and (= (native-ring-test! (mut native) 0 0xc040 2) -110)
                 (= low 0) (= high 1) (= wptr 0x100000000))))))
 
 (defstruct Fixture [(type u32) (scratch u32) (deliver bool)])
 
-(defn read-scratch :cc (cc/NativeCc/C) [(context (ptr u8)) (reg u32)] (-> u32)
+(defn read-scratch :cc (cc/NativeCc::C) [(context (ptr u8)) (reg u32)] (-> u32)
   (if (= reg 0xc040) (.scratch (cast (ptr Fixture) context)) 0))
 
-(defn write-scratch! :cc (cc/NativeCc/C) [(context (ptr u8)) (reg u32) (value u32)]
+(defn write-scratch! :cc (cc/NativeCc::C) [(context (ptr u8)) (reg u32) (value u32)]
   (-> void)
   (when (= reg 0xc040)
     (set! (.scratch (cast (ptr Fixture) context)) value)))
 
-(defn submit-test! :cc (cc/NativeCc/C) [(context (ptr u8)) (packet (ptr u32)) (size u32)]
+(defn submit-test! :cc (cc/NativeCc::C) [(context (ptr u8)) (packet (ptr u32)) (size u32)]
   (-> bool)
   (let [state (cast (ptr Fixture) context)
         valid
@@ -150,7 +150,7 @@
     (when (and valid (.deliver state)) (set! (.scratch state) 0xdeadbeef))
     valid))
 
-(defn test-delay! :cc (cc/NativeCc/C) [(context (ptr u8)) (microseconds u32)] (-> void)
+(defn test-delay! :cc (cc/NativeCc::C) [(context (ptr u8)) (microseconds u32)] (-> void)
   (do))
 
 (defn verify! [] (-> bool)
@@ -181,7 +181,7 @@
 
 (extern firmware-address
         :cc
-        (cc/NativeCc/C)
+        (cc/NativeCc::C)
         :as
         "coil_gfx11_firmware_address"
         [u32]
@@ -189,7 +189,7 @@
 
 (extern firmware-size
         :cc
-        (cc/NativeCc/C)
+        (cc/NativeCc::C)
         :as
         "coil_gfx11_firmware_size"
         [u32]
@@ -233,7 +233,7 @@
 (defn firmware-staging-size [] (-> u64)
   (block :result
     (let [(mut bytes) (: 0 u64)]
-      (for kind PSP-FIRMWARE-KINDS
+      (for [kind PSP-FIRMWARE-KINDS]
         (match (embedded-psp-part kind)
           (None [] (return-from :result 0))
           (Some [data]
@@ -245,11 +245,11 @@
   (block :result
     (when (= (firmware-size 0) 0)
       (return-from :result "No Strix Halo GFX firmware embedded"))
-    (for id (: [4 5 6] (slice u32))
+    (for [id (: [4 5 6] (slice u32))]
       (let [toc (embedded-blob id)]
         (when (and (> (len toc) 0) (= (len (firmware/toc-payload toc)) 0))
           (return-from :result "Invalid PSP firmware table"))))
-    (for kind PSP-FIRMWARE-KINDS
+    (for [kind PSP-FIRMWARE-KINDS]
       (match (embedded-psp-part kind)
         (None [] (return-from :result "Invalid Strix Halo GFX firmware"))
         (Some [data]
@@ -259,7 +259,7 @@
               (when (= address 0)
                 (return-from :result "Strix Halo GFX firmware staging allocation failed"))
               (let [destination (cast (ptr u8) address)]
-                (for offset (range 0 (len data))
+                (for [offset (range 0 (len data))]
                   (primitive/volatile-store! (index destination offset) (get data offset)))
                 (let [equal (= (slice::new destination (len data)) data)
                       released (memory/release! address)]
@@ -269,7 +269,7 @@
 
 (defn print-address! [(value u64)] (-> void)
   (serial/text! "0x")
-  (for i (range 0 8)
+  (for [i (range 0 8)]
     (serial/hex! (cast u8 (>> value (cast u64 (* (- 7 i) 8)))))))
 
 (defn report-hubs! [(table (slice u8)) (words u64)] (-> void)
@@ -372,7 +372,7 @@
 
 (defn discovery-ready? [(mailbox (ptr u32))] (-> bool)
   (block :result
-    (for attempt (range 0 2000)
+    (for [attempt (range 0 2000)]
       (let [value (primitive/volatile-load u32 mailbox)]
         (when (= value 0xffffffff) (return-from :result false))
         (when (!= (& value 0x80000000) 0) (return-from :result true))
@@ -404,7 +404,7 @@
             (mut previous) (: 0xffffffff u32)]
         ; Linux AMDGPU's MM_INDEX/MM_DATA read sequence. This driver has
         ; one boot CPU and does not start GPU interrupts or queues here.
-        (for i (range 0 2560)
+        (for [i (range 0 2560)]
           (primitive/volatile-store! index-register
                                      (| (cast u32 location) 0x80000000))
           (let [upper (cast u32 (>> location 31))]

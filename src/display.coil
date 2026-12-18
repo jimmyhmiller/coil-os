@@ -116,11 +116,11 @@
   (let [composed (gop-composed)
         presented (gop-presented)
         initialized (load (gop-presented?))]
-    (for y (range 0 HEIGHT)
+    (for [y (range 0 HEIGHT)]
       (let [source (index composed (* y WIDTH))
             previous (index presented (* y WIDTH))
             destination (index scanout (* y stride))]
-        (for x (range 0 WIDTH)
+        (for [x (range 0 WIDTH)]
           (let [color (load (index source x))]
             (when (or (not initialized) (!= color (load (index previous x))))
               (primitive/volatile-store! (index destination x) color)

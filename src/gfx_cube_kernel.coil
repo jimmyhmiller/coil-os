@@ -1,0 +1,9 @@
+(module gfx-cube-kernel)
+(import "gfx-cube-shader" :as shader)
+
+; The host build retargets this entry to AMDGPU. Exporting it keeps it in
+; the IR under a name the hardware entry stub can call.
+(export-c [cube-pixel :as "coil_cube_pixel"])
+
+(defn cube-pixel :inline (Always) [(x u32) (y u32) (rotation u32)] (-> u32)
+  (shader/pixel-view x y rotation))

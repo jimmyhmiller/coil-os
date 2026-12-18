@@ -48,10 +48,10 @@
                     ring-index (& first mask)
                     tail (- capacity ring-index)
                     before-wrap (if (< tail required) tail required)]
-                (for i (range 0 length)
+                (for [i (range 0 length)]
                   (let [at (cast i64 (& (+ first (cast u32 i)) mask))]
                     (primitive/volatile-store! (index words at) (get packet i))))
-                (for i (range length (cast i64 required))
+                (for [i (range length (cast i64 required))]
                   (let [at (cast i64 (& (+ first (cast u32 i)) mask))]
                     (primitive/volatile-store! (index words at) (: 0xffff1000 u32))))
                 (cache/synchronize! (cast u64 (index words (cast i64 ring-index))) (* (cast u64 before-wrap) 4))

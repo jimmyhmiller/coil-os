@@ -90,8 +90,8 @@
         pixel (display/pixel-color color)]
     (when (not (and (>= (* (- right left) (- bottom top)) 128)
                     (display/fill! left top (- right left) (- bottom top) color)))
-      (for row (range top bottom)
-        (for column (range left right)
+      (for [row (range top bottom)]
+        (for [column (range left right)]
           (primitive/volatile-store! (index pixels
                                             (+ (* row pitch) column))
                                      pixel))))))
@@ -186,10 +186,10 @@
 
 (defn label! [(pixels (ptr u32)) (x i64) (y i64) (text (slice u8)) (color u32)]
   (-> void)
-  (for i (range 0 (len text))
+  (for [i (range 0 (len text))]
     (let [bits (glyph (get text i))]
-      (for row (range 0 7)
-        (for column (range 0 5)
+      (for [row (range 0 7)]
+        (for [column (range 0 5)]
           (let [shift (cast u64 (- 34 (+ (* row 5) column)))]
             (when (!= (& (>> bits shift) 1) 0)
               (rectangle! pixels
@@ -200,15 +200,15 @@
                           color))))))))
 
 (defn cursor! [(pixels (ptr u32)) (x i64) (y i64)] (-> void)
-  (for row (range 0 15)
+  (for [row (range 0 15)]
     (rectangle! pixels x (+ y row) (+ 2 (/ row 2)) 1 0x0015222c)
     (when (and (> row 1) (< row 13))
       (rectangle! pixels (+ x 1) (+ y row) (/ row 2) 1 0x00f4f6ee))))
 
 (defn native-cube! [(pixels (ptr u32)) (address u64) (x i64) (y i64)] (-> void)
   (let [source (cast (ptr u32) address)]
-    (for row (range 0 native-cube/HEIGHT)
-      (for column (range 0 native-cube/WIDTH)
+    (for [row (range 0 native-cube/HEIGHT)]
+      (for [column (range 0 native-cube/WIDTH)]
         (let [color (primitive/volatile-load u32
                       (index source (+ (* row native-cube/WIDTH) column)))]
           (rectangle! pixels (+ x (* column 2)) (+ y (* row 2)) 2 2 (& color 0xffffff)))))))
@@ -276,8 +276,8 @@
     (when (.gpu-visible desktop)
       (label! pixels 752 22 "VIRGL 3D" 0x00e5eee9)
       (if (.gpu-image desktop)
-          (for y (range 0 64)
-            (for x (range 0 64)
+          (for [y (range 0 64)]
+            (for [x (range 0 64)]
               (let [color (virgl/pixel (cast u32 (+ (* (- 63 y) 64) x)))]
                 (rectangle! pixels
                             (+ 752 (* x 3))
@@ -322,7 +322,7 @@
       (let [(mut digits) (zeroed (array u8 6))
             text (cast (ptr u8) (mut digits))
             (mut remaining) (.passkey desktop)]
-        (for i (range 0 6)
+        (for [i (range 0 6)]
           (store! (index text (- 5 i)) (+ 48 (cast u8 (% remaining 10))))
           (set! remaining (/ remaining 10)))
         (rectangle! pixels 196 206 568 124 0x00e5eee9)
@@ -349,7 +349,7 @@
         (set! line (+ line 1))
         (set! start (if (and (< end (len history)) (= (get history end) 10)) (+ end 1) end))))
     (let [first (if (> line rows) (- line rows) 0)]
-      (for row (range first line)
+      (for [row (range first line)]
         (let [slot (% row rows)]
           (label! pixels 28 (+ 122 (* (- row first) 18))
                   (slice::new (index (slice::data history) (load (index (mut starts) slot)))
@@ -377,13 +377,13 @@
 (defn render! [(desktop (ptr Desktop))] (-> bool)
   (if (.diagnostics desktop) (render-diagnostics! desktop) (render-desktop! desktop)))
 
-(defn show-pairing-passkey! :cc (cc/NativeCc/C) [(passkey u32)] (-> void)
+(defn show-pairing-passkey! :cc (cc/NativeCc::C) [(passkey u32)] (-> void)
   (let [desktop (state)]
     (when (.active desktop)
       (set! (.passkey desktop) passkey)
       (render! desktop))))
 
-(defn refresh-diagnostics! :cc (cc/NativeCc/C) [] (-> void)
+(defn refresh-diagnostics! :cc (cc/NativeCc::C) [] (-> void)
   (let [desktop (state)]
     (when (and (.active desktop) (.diagnostics desktop)
                (!= (.diagnostic-revision desktop) (debug/revision)))
@@ -508,13 +508,13 @@
 
 (defn drain-queued-input! [(desktop (ptr Desktop))] (-> bool)
   (let [(mut changed) false]
-    (for i (range 0 32)
+    (for [i (range 0 32)]
       (match (input/dequeue!)
         (None [] (break))
         (Some [event]
           (let [dirty (match event
-                        (input/Event/Key [usage modifiers] (key! desktop usage modifiers))
-                        (input/Event/Pointer [dx dy buttons]
+                        (input/Event::Key [usage modifiers] (key! desktop usage modifiers))
+                        (input/Event::Pointer [dx dy buttons]
                           (pointer! desktop dx dy buttons)))]
             (set! changed (or changed dirty))))))
     changed))
@@ -522,35 +522,35 @@
 (defn poll-wired-input! [(desktop (ptr Desktop))] (-> bool)
   (let [(mut changed) false]
     ; Coalesce queued movement, while keeping a bound on work per poll.
-    (for i (range 0 32)
+    (for [i (range 0 32)]
       (when (not (and (.input-ready desktop) (ps2/pending?))) (break))
       (let [event (ps2/poll! (field desktop input))]
         (match event
           (Some [event]
                 (let [dirty
                         (match event
-                          (input/Event/Key [usage modifiers] (key! desktop usage modifiers))
-                          (input/Event/Pointer [dx dy buttons]
+                          (input/Event::Key [usage modifiers] (key! desktop usage modifiers))
+                          (input/Event::Pointer [dx dy buttons]
                                          (pointer! desktop dx dy buttons)))]
                   (set! changed (or changed dirty))))
           (None [] (do)))))
     (let [usb-was-ready (xhci/keyboard-active?)]
-      (for i (range 0 6)
+      (for [i (range 0 6)]
         (match (xhci/poll-key!)
           (None [] (break))
           (Some [event]
             (match event
-              (input/Event/Key [usage modifiers]
+              (input/Event::Key [usage modifiers]
                 (set! changed (or (key! desktop usage modifiers) changed)))
               (_ (do))))))
       (when (and usb-was-ready (not (xhci/keyboard-active?)))
         (set! changed true)))
     (let [mouse-was-ready (xhci/mouse-active?)]
-      (for i (range 0 32)
+      (for [i (range 0 32)]
         (match (xhci/poll-mouse!)
           (Some [event]
                 (match event
-                  (input/Event/Pointer [dx dy buttons]
+                  (input/Event::Pointer [dx dy buttons]
                                  (set! changed
                                        (or (pointer! desktop dx dy buttons)
                                            changed)))
@@ -563,7 +563,7 @@
     changed))
 
 ; Wired polling preserves tracked Bluetooth completions on a shared event ring.
-(defn process-pairing-input! :cc (cc/NativeCc/C) [] (-> void)
+(defn process-pairing-input! :cc (cc/NativeCc::C) [] (-> void)
   (let [desktop (state)]
     (when (.active desktop)
       (let [bluetooth (drain-queued-input! desktop)

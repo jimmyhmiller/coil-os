@@ -24,7 +24,7 @@
 (defn tsc-frequency [] (-> (ptr u64))
   (primitive/alloc-static u64))
 
-(defn calibrate! [(stall (fnptr (cc/NativeCc/C) [u64] u64))] (-> void)
+(defn calibrate! [(stall (fnptr (cc/NativeCc::C) [u64] u64))] (-> void)
   (let [start (cycles)
         status (call-ptr stall 10000)
         elapsed (- (cycles) start)]
@@ -38,7 +38,7 @@
   (let [port (acpi/timer-port)]
     (when (!= port 0)
       (let [initial (& (pci/in32 port) 0xffffff)]
-        (for i (range 0 1024)
+        (for [i (range 0 1024)]
           (let [current (& (pci/in32 port) 0xffffff)]
             (when (and (!= current initial) (!= current 0xffffff))
               (store! (pm-port) port)

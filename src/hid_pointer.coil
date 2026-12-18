@@ -16,7 +16,7 @@
 
 (defn unsigned-value [(bytes (slice u8)) (start i64) (size i64)] (-> u32)
   (let [(mut value) (: 0 u32)]
-    (for i (range 0 size)
+    (for [i (range 0 size)]
       (set! value (| value (<< (cast u32 (get bytes (+ start i))) (cast u32 (* i 8))))))
     value))
 
@@ -46,7 +46,7 @@
         (do
           (set! (.bits layout) (+ first (* width count)))
           (when (and mouse (= (& flags 3) 2))
-            (for i (range 0 count)
+            (for [i (range 0 count)]
               (let [id (usage-at local i)
                     offset (+ first (* i width))]
                 (if (and (.signed global) (!= (& flags 4) 0))
@@ -131,7 +131,7 @@
 
 (defn bits [(report (slice u8)) (offset i64) (width i64)] (-> i64)
   (let [(mut result) 0]
-    (for i (range 0 width)
+    (for [i (range 0 width)]
       (let [position (+ offset i)
             bit (& (>> (cast i64 (get report (/ position 8))) (% position 8)) 1)]
         (set! result (| result (<< bit i)))))
@@ -151,7 +151,7 @@
   (let [(mut selected) layout]
     (if (!= (len report) (/ (+ (.bits (mut selected)) 7) 8))
         (None)
-        (Some (input/Event/Pointer
+        (Some (input/Event::Pointer
                 (axis report (.x (mut selected)))
                 (axis report (.y (mut selected)))
                 (| (button report (.left (mut selected)))
@@ -171,5 +171,5 @@
           (None [] false)
           (Some [event]
             (match event
-              (input/Event/Pointer [x y buttons] (and (= x -2) (= y 3) (= buttons 5)))
+              (input/Event::Pointer [x y buttons] (and (= x -2) (= y 3) (= buttons 5)))
               (_ false))))))))

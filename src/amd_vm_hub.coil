@@ -179,8 +179,8 @@
           ; Linux invalidation engine the full address range.
           (write-register! mmio identity 0xffffffff)
           (write-register! mmio (+ identity 1) 0xf)
-          (for i (range 2 6) (write-register! mmio (+ identity (cast u64 i)) 0))
-          (for i (range 0 18)
+          (for [i (range 2 6)] (write-register! mmio (+ identity (cast u64 i)) 0))
+          (for [i (range 0 18)]
             (let [address (+ first (cast u64 (* i 2)))]
               (write-register! mmio address 0xffffffff)
               (write-register! mmio (+ address 1) 0x1f)))
@@ -224,7 +224,7 @@
 
 (defn wait-flag! [(mmio (ptr u32)) (register u64) (timeout-us u32)] (-> bool)
   (block :result
-    (for i (range 0 (cast i64 timeout-us))
+    (for [i (range 0 (cast i64 timeout-us))]
       (let [value (read-register mmio register)]
         (when (and (!= value 0xffffffff) (!= (& value 1) 0))
           (return-from :result true)))
@@ -267,7 +267,7 @@
         hub (Registers :control 0x840 :base 0x8ab :fault 0x809 :l2 0x800
                        :system 0x9ee :default-page 0x9d8 :range-low 0x887
                        :mmhub-base (Some (: 0 u64)))]
-    (for i (range 0 4096) (primitive/volatile-store! (index mmio i) (: 0 u32)))
+    (for [i (range 0 4096)] (primitive/volatile-store! (index mmio i) (: 0 u32)))
     (and (let [hdp (HdpRegisters :flush 0xe17 :memory-size 0xde3)]
            (write-register! mmio 0xe17 1)
            (write-register! mmio 0xde3 512)

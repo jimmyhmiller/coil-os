@@ -4,7 +4,7 @@
 
 (export synchronize!)
 
-(defcc cache-query :params [] :ret rax :clobber [rax rcx rdx] :lower (cc/Lowering/Shim))
+(defcc cache-query :params [] :ret rax :clobber [rax rcx rdx] :lower (cc/Lowering::Shim))
 
 (defn line-bytes :cc cache-query :inline (Always) [] (-> u64)
   (primitive/machine-code (X86_64)
@@ -20,7 +20,7 @@
     0x0f 0x44 0xc1                 ; cmovz eax, ecx
     0x5b))                         ; pop rbx
 
-(defcc flush-address :params [rdx] :clobber [] :lower (cc/Lowering/Shim))
+(defcc flush-address :params [rdx] :clobber [] :lower (cc/Lowering::Shim))
 
 (defn flush-line! :cc flush-address :inline (Always) [(address u64)] (-> void)
   (primitive/machine-code (X86_64) 0x0f 0xae 0x3a)) ; clflush [rdx]

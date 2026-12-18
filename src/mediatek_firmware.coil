@@ -35,7 +35,7 @@
               end (+ SECTION-TABLE (* SECTION-STRIDE count))
               (mut payload) false]
           (when (or (= count 0) (> end available)) (return-from :result false))
-          (for index (range 0 count)
+          (for [index (range 0 count)]
             (let [entry (section-map index)
                   start (section-offset image index)
                   size (le32 image (+ entry 8))

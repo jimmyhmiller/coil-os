@@ -25,10 +25,10 @@
 (defn screen-log [] (-> (ptr History))
   (primitive/alloc-static History))
 
-(defn display-callback [] (-> (ptr (Option (fnptr (cc/NativeCc/C) [] void))))
-  (primitive/alloc-static (Option (fnptr (cc/NativeCc/C) [] void))))
+(defn display-callback [] (-> (ptr (Option (fnptr (cc/NativeCc::C) [] void))))
+  (primitive/alloc-static (Option (fnptr (cc/NativeCc::C) [] void))))
 
-(defn set-display! [(refresh (fnptr (cc/NativeCc/C) [] void))] (-> void)
+(defn set-display! [(refresh (fnptr (cc/NativeCc::C) [] void))] (-> void)
   (store! (display-callback) (Some refresh)))
 
 (defn refresh-display! [] (-> void)
@@ -38,7 +38,7 @@
 
 (defn append-line! [(out (ptr u8)) (start i64) (message (slice u8))] (-> i64)
   (let [length (len message)]
-    (for i (range 0 length)
+    (for [i (range 0 length)]
       (store! (index out (+ start i)) (get message i)))
     (store! (index out (+ start length)) (: 10 u8))
     (+ start length 1)))
@@ -53,7 +53,7 @@
         (while (and (< first (.length state)) (!= (load (index out (- first 1))) 10))
           (set! first (+ first 1)))
         (set! (.length state) (- (.length state) first))
-        (for i (range 0 (.length state))
+        (for [i (range 0 (.length state))]
           (store! (index out i) (load (index out (+ first i))))))
       (set! (.length state) (append-line! out (.length state) message))
       (set! (.revision state) (+ (.revision state) 1)))))
@@ -91,7 +91,7 @@
       (when (or (and (!= stride 7) (!= stride 21)) (= (len pdu) 2)
                 (!= (% (- (len pdu) 2) stride) 0))
         (return-from :result 0))
-      (for i (range 0 (/ (- (len pdu) 2) stride))
+      (for [i (range 0 (/ (- (len pdu) 2) stride))]
         (let [position (+ 2 (* stride i))
               declaration (le/word pdu position)
               properties (get pdu (+ position 2))
@@ -112,7 +112,7 @@
     (store! (index bytes 2) (: 4 u8))
     (store! (index bytes 4) (: 8 u8))
     (store! (index bytes 5) (: 5 u8))
-    (for i (range 0 16)
+    (for [i (range 0 16)]
       (store! (index bytes (+ 7 i)) (get (uuid) i)))
     (and (le/advertised-service?
            (: [17 7 3 101 42 108 154 184 123 183 105 69 58 45 14 125 211 83] (slice u8))
@@ -137,7 +137,7 @@
   (store! (index out (+ at 1)) (cast u8 (>> value 8))))
 
 (defn put-uuid! [(out (ptr u8)) (at i64) (value (slice u8))] (-> void)
-  (for i (range 0 16) (store! (index out (+ at i)) (get value i))))
+  (for [i (range 0 16)] (store! (index out (+ at i)) (get value i))))
 
 (defn att-error! [(out (ptr u8)) (opcode u8) (handle u32) (status u8)] (-> u32)
   (store! out (: 1 u8))
@@ -189,7 +189,7 @@
                     (let [remaining (- (len data) offset)
                           length (if (> remaining 22) 22 remaining)]
                       (store! out (+ opcode 1))
-                      (for i (range 0 length)
+                      (for [i (range 0 length)]
                         (store! (index out (+ i 1)) (get data (+ offset i))))
                       (cast u32 (+ length 1)))))
         (and (= opcode 4) (= (len request) 5)) (att-error! out opcode handle 0x0a)

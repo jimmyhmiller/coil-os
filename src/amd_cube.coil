@@ -19,9 +19,9 @@
 
 (const OUTPUT-BYTES (cast u64 (* WIDTH HEIGHT 4)))
 
-(extern shader-code :cc (cc/NativeCc/C) :as "coil_radeon_cube_code" [] (-> (ptr u8)))
-(extern shader-size :cc (cc/NativeCc/C) :as "coil_radeon_cube_size" [] (-> u32))
-(extern shader-resource1 :cc (cc/NativeCc/C) :as "coil_radeon_cube_rsrc1" [] (-> u32))
+(extern shader-code :cc (cc/NativeCc::C) :as "coil_radeon_cube_code" [] (-> (ptr u8)))
+(extern shader-size :cc (cc/NativeCc::C) :as "coil_radeon_cube_size" [] (-> u32))
+(extern shader-resource1 :cc (cc/NativeCc::C) :as "coil_radeon_cube_rsrc1" [] (-> u32))
 
 (defn packet3 [(opcode u32) (count u32) (compute bool)] (-> u32)
   (| 0xc0000000 (| (<< count 16) (| (<< opcode 8) (if compute 2 0)))))
@@ -30,7 +30,7 @@
                        (register u32) (values (slice u32))] (-> i64)
   (store! (index out at) (packet3 0x76 (cast u32 (len values)) true))
   (store! (index out (+ at 1)) (- register 0x2c00))
-  (for i (range 0 (len values))
+  (for [i (range 0 (len values))]
     (store! (index out (+ at 2 i)) (get values i)))
   (+ at 2 (len values)))
 
@@ -39,7 +39,7 @@
   (let [words (: [(packet3 0x49 6 false) 0x06603514 0x20000000
                   (cast u32 fence) (cast u32 (>> fence 32)) sequence 0 0]
                  (slice u32))]
-    (for i (range 0 (len words)) (store! (index out (+ at i)) (get words i)))
+    (for [i (range 0 (len words))] (store! (index out (+ at i)) (get words i)))
     (+ at (len words))))
 
 (defn commands! [(out (ptr u32)) (capacity i64) (program u64) (pixels u64)
@@ -63,7 +63,7 @@
             ; and data caches before the GPU fetches the CPU-uploaded code.
             acquire (: [(packet3 0x58 6 false) 0 0xffffffff 0xffffff 0 0 10 0xc3b1]
                        (slice u32))
-            _ (for i (range 0 (len acquire)) (store! (index out i) (get acquire i)))
+            _ (for [i (range 0 (len acquire))] (store! (index out i) (get acquire i)))
             a (write-registers! out (len acquire) 0x2e04 grid)
             b (write-registers! out a 0x2e0c code)
             c (write-registers! out b 0x2e12 shader-config)
@@ -75,14 +75,14 @@
             g (write-registers! out f 0x2e28 (: [0] (slice u32)))
             h (write-registers! out g 0x2e40 user-data)
             dispatch (: [(packet3 0x15 3 true) (if probe 1 16) (if probe 1 12) 1 0x8005] (slice u32))]
-        (for i (range 0 (len dispatch)) (store! (index out (+ h i)) (get dispatch i)))
+        (for [i (range 0 (len dispatch))] (store! (index out (+ h i)) (get dispatch i)))
         (release! out (+ h (len dispatch)) fence sequence))))
 
 
 (defn identical! [(pixels (ptr u32)) (rotation u32)] (-> bool)
   (block :result
-    (for y (range 0 HEIGHT)
-      (for x (range 0 WIDTH)
+    (for [y (range 0 HEIGHT)]
+      (for [x (range 0 WIDTH)]
         (let [real (primitive/volatile-load u32 (index pixels (+ (* y WIDTH) x)))
               expected (shader/pixel-view (cast u32 x) (cast u32 y) rotation)]
           (when (!= real expected)
@@ -132,7 +132,7 @@
             start (.producer ring)
             sequence (completion-sequence start)
             count (commands! out 64 program-gpu frame-gpu fence-gpu 0xe02f0000 sequence 0 true)]
-        (for i (range 0 (len code))
+        (for [i (range 0 (len code))]
           (primitive/volatile-store! (index program i) (get code i)))
         (primitive/volatile-store! pixel (: 0 u32))
         (primitive/volatile-store! fence (: 0 u32))
@@ -165,11 +165,11 @@
           out (cast (ptr u32) (mut packet))
           count (commands! out 64 program-gpu frame-gpu fence-gpu (shader-resource1) sequence rotation false)]
       (when (or (= size 0) (> size 4096) (= count 0)) (return-from :result (InvalidShader)))
-      (for i (range 0 (cast i64 size))
+      (for [i (range 0 (cast i64 size))]
         (primitive/volatile-store! (index program i) (load (index code i))))
       ; The shader produces 24-bit RGB. Poison every pixel so even an
       ; unchanged background pixel has to be written by this dispatch.
-      (for i (range 0 (* WIDTH HEIGHT))
+      (for [i (range 0 (* WIDTH HEIGHT))]
         (primitive/volatile-store! (index frame i) (: 0xffffffff u32)))
       (primitive/volatile-store! fence (: 0 u32))
       (cache/synchronize! program-cpu (cast u64 size))

@@ -6,7 +6,7 @@
 
 (defn contains? [(keys (ptr u8)) (count i64) (usage u8)] (-> bool)
   (block :result
-    (for i (range 0 count)
+    (for [i (range 0 count)]
       (when (= (load (index keys i)) usage) (return-from :result true)))
     false))
 
@@ -17,19 +17,19 @@
   (block :result
     (when (or (!= (len report) 8) (!= (get report 1) 0))
       (return-from :result 0))
-    (for i (range 2 8)
+    (for [i (range 2 8)]
       (let [usage (get report i)]
         (when (and (> usage 0) (<= usage 3))
           (return-from :result 0))))
     (let [previous (cast (ptr u8) (field state keys))
           current (index (slice::data report) 2)
           (mut presses) (: 0 u8)]
-      (for i (range 0 6)
+      (for [i (range 0 6)]
         (let [usage (load (index current i))]
           (when (and (!= usage 0)
                      (not (contains? previous 6 usage))
                      (not (contains? current i usage)))
             (set! presses (| presses (<< (: 1 u8) (cast u8 i)))))))
-      (for i (range 0 6)
+      (for [i (range 0 6)]
         (store! (index previous i) (load (index current i))))
       presses)))

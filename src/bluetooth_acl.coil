@@ -10,7 +10,7 @@
 
 (defn copy! [(output (ptr u8)) (position i64) (bytes (slice u8)) (first i64)]
   (-> void)
-  (for i (range first (len bytes))
+  (for [i (range first (len bytes))]
     (store! (index output (+ position (- i first))) (get bytes i))))
 
 ; Return the reassembled packet size, zero while awaiting further

@@ -12,7 +12,7 @@
 
 (extern create-ring!
         :cc
-        (cc/NativeCc/C)
+        (cc/NativeCc::C)
         :as
         "coil_linux_psp13_ring_create"
         [(ptr u8) (ptr gfx/RingIo) u32 u64 u32 u32]
@@ -20,14 +20,14 @@
 
 (extern stop-ring!
         :cc
-        (cc/NativeCc/C)
+        (cc/NativeCc::C)
         :as
         "coil_linux_psp13_ring_stop"
         [(ptr u8) (ptr gfx/RingIo) u32 u32]
         (-> i32))
 
 (defn initialize-command! [(out (ptr u32)) (id u32)] (-> void)
-  (for i (range 0 256) (store! (index out i) (: 0 u32)))
+  (for [i (range 0 256)] (store! (index out i) (: 0 u32)))
   (store! (index out 0) (: 1024 u32))
   (store! (index out 1) (: 1 u32))
   (store! (index out 2) id))
@@ -117,7 +117,7 @@
           (= sequence 0))
       false
       (do
-        (for i (range 0 16) (store! (index out i) (: 0 u32)))
+        (for [i (range 0 16)] (store! (index out i) (: 0 u32)))
         (store! (index out 0) (cast u32 command))
         (store! (index out 1) (cast u32 (>> command 32)))
         (store! (index out 3) (cast u32 fence))
@@ -128,7 +128,7 @@
 ; Linux PSP13 native kernel ring write pointer is measured in dwords.
 ; Serialize submissions and wait for the preceding fence before reusing a slot.
 (defn publish-frame! [(context (ptr u8)) (io (ptr gfx/RingIo))
-                      (flush (fnptr (cc/NativeCc/C) [(ptr u8)] void))
+                      (flush (fnptr (cc/NativeCc::C) [(ptr u8)] void))
                       (mp0 u32) (ring (ptr u32)) (words i64)
                       (command u64) (fence u64) (sequence u32)] (-> bool)
   (if (or (!= words 1024) (> mp0 0xffffff7c))
@@ -147,11 +147,11 @@
 ; Linux invalidates HDP before reading a GPU-written fence. Callers must
 ; retain all in-flight ring, command and fence memory after timeout.
 (defn wait-fence! [(context (ptr u8)) (io (ptr gfx/RingIo))
-                   (invalidate (fnptr (cc/NativeCc/C) [(ptr u8)] void))
+                   (invalidate (fnptr (cc/NativeCc::C) [(ptr u8)] void))
                    (fence (ptr u32)) (sequence u32) (attempts i64)] (-> bool)
   (block :result
     (when (= sequence 0) (return-from :result false))
-    (for i (range 0 attempts)
+    (for [i (range 0 attempts)]
       (call-ptr invalidate context)
       (when (= (primitive/volatile-load u32 fence) sequence)
         (return-from :result true))
@@ -169,14 +169,14 @@
 ; buffer and its addresses must remain valid until reap or ring shutdown.
 (defn queue-command! [(queue (ptr CommandQueue)) (context (ptr u8))
                        (io (ptr gfx/RingIo)) (mp0 u32)
-                       (flush (fnptr (cc/NativeCc/C) [(ptr u8)] void))
+                       (flush (fnptr (cc/NativeCc::C) [(ptr u8)] void))
                        (request (slice u32))] (-> bool)
   (if (or (.in-flight queue) (!= (len request) 256)
           (!= (get request 0) 1024) (!= (get request 1) 1))
       false
       (let [next (+ (.sequence queue) 1)
             sequence (if (= next 0) 1 next)]
-        (for i (range 0 256)
+        (for [i (range 0 256)]
           (primitive/volatile-store! (index (.command queue) i) (get request i)))
         (primitive/volatile-store! (.fence queue) (: 0 u32))
         (and (publish-frame! context io flush mp0 (.ring queue) 1024
@@ -187,7 +187,7 @@
                true)))))
 
 (defn reap-command! [(queue (ptr CommandQueue)) (context (ptr u8)) (io (ptr gfx/RingIo))
-                      (invalidate (fnptr (cc/NativeCc/C) [(ptr u8)] void))
+                      (invalidate (fnptr (cc/NativeCc::C) [(ptr u8)] void))
                       (attempts i64)] (-> Completion)
   (cond (not (.in-flight queue)) (Invalid)
         (not (wait-fence! context io invalidate (.fence queue) (.sequence queue) attempts))
@@ -264,12 +264,12 @@
 (defstruct Fixture
   [(position u32) (mode u32) (message u32) (elapsed u32) (valid bool)])
 
-(defn read-test :cc (cc/NativeCc/C) [(context (ptr u8)) (reg u32)] (-> u32)
+(defn read-test :cc (cc/NativeCc::C) [(context (ptr u8)) (reg u32)] (-> u32)
   (let [state (cast (ptr Fixture) context)]
     (when (!= reg 0x1080) (set! (.valid state) false))
     (.message state)))
 
-(defn write-test! :cc (cc/NativeCc/C) [(context (ptr u8)) (reg u32) (value u32)]
+(defn write-test! :cc (cc/NativeCc::C) [(context (ptr u8)) (reg u32) (value u32)]
   (-> void)
   (let [state (cast (ptr Fixture) context)
         step (.position state)
@@ -281,14 +281,14 @@
     (set! (.position state) (+ step 1))
     (when (= reg 0x1080) (set! (.message state) 0))))
 
-(defn delay-test! :cc (cc/NativeCc/C) [(context (ptr u8)) (us u32)] (-> void)
+(defn delay-test! :cc (cc/NativeCc::C) [(context (ptr u8)) (us u32)] (-> void)
   (let [state (cast (ptr Fixture) context)]
     (set! (.elapsed state) (+ (.elapsed state) us))
     (when (= us 20000)
       (cond (= (.mode state) 0) (set! (.message state) 0x80000000)
             (= (.mode state) 1) (set! (.message state) 0x80000006)))))
 
-(defn submit-unused :cc (cc/NativeCc/C) [(context (ptr u8))
+(defn submit-unused :cc (cc/NativeCc::C) [(context (ptr u8))
                                 (packet (ptr u32))
                                 (size u32)] (-> bool)
   false)
@@ -296,16 +296,16 @@
 (defstruct PublishFixture
   [(offset u32) (flushed bool) (published bool) (ring (ptr u32))])
 
-(defn read-wptr :cc (cc/NativeCc/C) [(context (ptr u8)) (register u32)] (-> u32)
+(defn read-wptr :cc (cc/NativeCc::C) [(context (ptr u8)) (register u32)] (-> u32)
   (if (= register 0x1083) (.offset (cast (ptr PublishFixture) context)) 0xffffffff))
 
-(defn flush-ring! :cc (cc/NativeCc/C) [(context (ptr u8))] (-> void)
+(defn flush-ring! :cc (cc/NativeCc::C) [(context (ptr u8))] (-> void)
   (let [state (cast (ptr PublishFixture) context)]
     (set! (.flushed state)
           (and (= (load (index (.ring state) 1008)) 0x23456000)
                (= (load (index (.ring state) 1013)) 7)))))
 
-(defn write-wptr! :cc (cc/NativeCc/C) [(context (ptr u8)) (register u32) (value u32)] (-> void)
+(defn write-wptr! :cc (cc/NativeCc::C) [(context (ptr u8)) (register u32) (value u32)] (-> void)
   (let [state (cast (ptr PublishFixture) context)]
     (set! (.published state) (and (.flushed state) (= register 0x1083) (= value 0)))))
 
@@ -327,13 +327,13 @@
 
 (defstruct FenceFixture [(invalidations i64) (sleeps i64) (fence u32)])
 
-(defn invalidate-fence! :cc (cc/NativeCc/C) [(context (ptr u8))] (-> void)
+(defn invalidate-fence! :cc (cc/NativeCc::C) [(context (ptr u8))] (-> void)
   (let [state (cast (ptr FenceFixture) context)]
     (set! (.invalidations state) (+ (.invalidations state) 1))
     (when (= (.invalidations state) 3)
       (primitive/volatile-store! (field state fence) (: 9 u32)))))
 
-(defn sleep-fence! :cc (cc/NativeCc/C) [(context (ptr u8)) (us u32)] (-> void)
+(defn sleep-fence! :cc (cc/NativeCc::C) [(context (ptr u8)) (us u32)] (-> void)
   (let [state (cast (ptr FenceFixture) context)]
     (when (= us 60) (set! (.sleeps state) (+ (.sleeps state) 1)))))
 
@@ -353,13 +353,13 @@
 
 (defstruct QueueFixture [(doorbell u32)])
 
-(defn queue-read :cc (cc/NativeCc/C) [(context (ptr u8)) (reg u32)] (-> u32)
+(defn queue-read :cc (cc/NativeCc::C) [(context (ptr u8)) (reg u32)] (-> u32)
   (if (= reg 0x1083) (.doorbell (cast (ptr QueueFixture) context)) 0xffffffff))
 
-(defn queue-write! :cc (cc/NativeCc/C) [(context (ptr u8)) (reg u32) (value u32)] (-> void)
+(defn queue-write! :cc (cc/NativeCc::C) [(context (ptr u8)) (reg u32) (value u32)] (-> void)
   (when (= reg 0x1083) (set! (.doorbell (cast (ptr QueueFixture) context)) value)))
 
-(defn queue-noop! :cc (cc/NativeCc/C) [(context (ptr u8))] (-> void) (do))
+(defn queue-noop! :cc (cc/NativeCc::C) [(context (ptr u8))] (-> void) (do))
 
 (defn verify-queue! [] (-> bool)
   (let [ring (cast (ptr u32) (primitive/alloc-static (array u32 1024)))

@@ -8,7 +8,7 @@
 
 (extern open-driver
         :cc
-        (cc/NativeCc/C)
+        (cc/NativeCc::C)
         :as
         "coil_linux_ne2k_open"
         [u32 u32 u32 u16]
@@ -16,7 +16,7 @@
 
 (extern send-frame
         :cc
-        (cc/NativeCc/C)
+        (cc/NativeCc::C)
         :as
         "coil_linux_ne2k_transmit"
         [(ptr u8) i64]
@@ -24,7 +24,7 @@
 
 (extern receive-frame
         :cc
-        (cc/NativeCc/C)
+        (cc/NativeCc::C)
         :as
         "coil_linux_ne2k_receive"
         [(ptr i64)]
@@ -32,13 +32,13 @@
 
 (extern release-frame
         :cc
-        (cc/NativeCc/C)
+        (cc/NativeCc::C)
         :as
         "coil_linux_ne2k_release"
         []
         (-> void))
 
-(extern mac-byte :cc (cc/NativeCc/C) :as "coil_linux_ne2k_mac" [i64] (-> u8))
+(extern mac-byte :cc (cc/NativeCc::C) :as "coil_linux_ne2k_mac" [i64] (-> u8))
 
 (defn transmit! [(context (ptr u8)) (frame (ptr u8)) (length i64)] (-> bool)
   (send-frame frame length))

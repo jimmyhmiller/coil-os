@@ -40,28 +40,28 @@
 
 (defstruct BootServices
   [(header-and-tpl (array u64 5))
-   (allocate-pages (fnptr (cc/NativeCc/C) [u32 u32 u64 (ptr u64)] u64))
+   (allocate-pages (fnptr (cc/NativeCc::C) [u32 u32 u64 (ptr u64)] u64))
    (free-pages u64)
-   (get-memory-map (fnptr (cc/NativeCc/C)
+   (get-memory-map (fnptr (cc/NativeCc::C)
                           [(ptr u64) (ptr u8) (ptr u64) (ptr u64) (ptr u32)]
                           u64))
-   (allocate-pool (fnptr (cc/NativeCc/C) [u32 u64 (ptr (ptr u8))] u64))
-   (free-pool (fnptr (cc/NativeCc/C) [(ptr u8)] u64))
+   (allocate-pool (fnptr (cc/NativeCc::C) [u32 u64 (ptr (ptr u8))] u64))
+   (free-pool (fnptr (cc/NativeCc::C) [(ptr u8)] u64))
    (through-uninstall-protocol (array u64 9))
-   (handle-protocol (fnptr (cc/NativeCc/C) [u64 (ptr Guid) (ptr (ptr PciIo))] u64))
+   (handle-protocol (fnptr (cc/NativeCc::C) [u64 (ptr Guid) (ptr (ptr PciIo))] u64))
    (through-unload-image (array u64 9))
-   (exit-boot-services (fnptr (cc/NativeCc/C) [u64 u64] u64))
+   (exit-boot-services (fnptr (cc/NativeCc::C) [u64 u64] u64))
    (next-monotonic-count u64)
-   (stall (fnptr (cc/NativeCc/C) [u64] u64))
+   (stall (fnptr (cc/NativeCc::C) [u64] u64))
    (through-protocols-per-handle (array u64 7))
-   (locate-handle-buffer (fnptr (cc/NativeCc/C)
+   (locate-handle-buffer (fnptr (cc/NativeCc::C)
                                 [u32
                                  (ptr Guid)
                                  (ptr u8)
                                  (ptr u64)
                                  (ptr (ptr u64))]
                                 u64))
-   (locate-protocol (fnptr (cc/NativeCc/C)
+   (locate-protocol (fnptr (cc/NativeCc::C)
                            [(ptr Guid) (ptr u8) (ptr (ptr GraphicsOutput))]
                            u64))])
 
@@ -69,13 +69,13 @@
 
 (defstruct PciIo
   [(through-io (array u64 6))
-   (read-config (fnptr (cc/NativeCc/C) [(ptr PciIo) u32 u32 u64 (ptr u32)] u64))
+   (read-config (fnptr (cc/NativeCc::C) [(ptr PciIo) u32 u32 u64 (ptr u32)] u64))
    (through-attributes (array u64 9))
-   (bar-attributes (fnptr (cc/NativeCc/C) [(ptr PciIo) u8 (ptr u64) (ptr (ptr u8))] u64))])
+   (bar-attributes (fnptr (cc/NativeCc::C) [(ptr PciIo) u8 (ptr u64) (ptr (ptr u8))] u64))])
 
 (defn unaligned64 [(bytes (ptr u8)) (offset i64)] (-> u64)
   (let [(mut value) (: 0 u64)]
-    (for i (range 0 8)
+    (for [i (range 0 8)]
       (set! value
             (| value
                (<< (cast u64 (load (index bytes (+ offset i))))
@@ -86,7 +86,7 @@
                      (protocol (ptr PciIo))
                      (id u32)]
   (-> void)
-  (for i (range 0 6)
+  (for [i (range 0 6)]
     (let [(mut resource) (cast (ptr u8) 0)
           status
             (call-ptr (.bar-attributes protocol)
@@ -125,7 +125,7 @@
                     (mut handles))]
     (when (= status 0)
       (when (<= count 8192)
-        (for i (range 0 (cast i64 count))
+        (for [i (range 0 (cast i64 count))]
           (let [(mut protocol) (cast (ptr PciIo) 0)
                 (mut id) (: 0 u32)
                 (mut class) (: 0 u32)]
@@ -155,7 +155,7 @@
   (block
     :done
       (when (<= (.configuration-count system-table) 1024)
-        (for i (range 0 (cast i64 (.configuration-count system-table)))
+        (for [i (range 0 (cast i64 (.configuration-count system-table)))]
           (let [entry (index (.configuration system-table) i)
                 guid (.guid entry)]
             (when (and (= (.first guid) 0x8868e871)
@@ -166,8 +166,8 @@
               (return-from :done (do))))))))
 
 (defstruct GraphicsOutput
-  [(query-mode (fnptr (cc/NativeCc/C) [(ptr GraphicsOutput) u32 (ptr u64) (ptr (ptr ModeInfo))] u64))
-   (set-mode (fnptr (cc/NativeCc/C) [(ptr GraphicsOutput) u32] u64))
+  [(query-mode (fnptr (cc/NativeCc::C) [(ptr GraphicsOutput) u32 (ptr u64) (ptr (ptr ModeInfo))] u64))
+   (set-mode (fnptr (cc/NativeCc::C) [(ptr GraphicsOutput) u32] u64))
    (blt u64)
    (mode (ptr GraphicsMode))])
 
@@ -216,7 +216,7 @@
           first (- physical offset)
           pages (/ (+ offset bytes 4095) 4096)
           direct (paging/writable-identity? first)]
-      (for i (range 0 (cast i64 pages))
+      (for [i (range 0 (cast i64 pages))]
         (let [page (+ first (* (cast u64 i) 4096))]
           (when (if direct (not (paging/writable-identity? page)) (paging/mapped? page))
             (return-from :result 0))))
@@ -360,7 +360,7 @@
         (None [] (do)))
       (when (and (!= (cast u64 mode) 0) (<= (.max-mode mode) 1024))
         (let [count (.max-mode mode)]
-          (for i (range 0 (cast i64 count))
+          (for [i (range 0 (cast i64 count))]
             (let [id (cast u32 i)
                   (mut size) (: 0 u64)
                   (mut info) (cast (ptr ModeInfo) 0)]

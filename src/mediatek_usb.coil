@@ -18,9 +18,9 @@
 
 (export observed-input-kind remembered-input firmware-status verify! connect-additional! input-active? transport-active? input-kind poll-input! release-input-transfers!)
 
-(extern firmware-data :cc (cc/NativeCc/C) :as "coil_mt7925_data" [] (-> (ptr u8)))
+(extern firmware-data :cc (cc/NativeCc::C) :as "coil_mt7925_data" [] (-> (ptr u8)))
 
-(extern firmware-size :cc (cc/NativeCc/C) :as "coil_mt7925_size" [] (-> u32))
+(extern firmware-size :cc (cc/NativeCc::C) :as "coil_mt7925_size" [] (-> u32))
 
 (defn read-unowned-event! [(rings (ptr Rings)) (slot u32)
                             (endpoint (ptr TransferEndpoint))
@@ -70,7 +70,7 @@
                                      0x20)
                                   bytes))
       (return-from :result false))
-    (for attempt (range 0 8)
+    (for [attempt (range 0 8)]
       (when (not (if service-input
                      (read-owned-event! rings (hid-link) (+ bytes 512) (clock/deadline 500) true)
                      (hci-event! rings slot endpoint (+ bytes 512))))
@@ -122,7 +122,7 @@
                     (start i64)
                     (count i64)]
   (-> void)
-  (for i (range 0 count) (store-byte! destination i (get image (+ start i)))))
+  (for [i (range 0 count)] (store-byte! destination i (get image (+ start i)))))
 
 (defn wmt-command! [(rings (ptr Rings))
                     (slot u32)
@@ -176,7 +176,7 @@
         length (mediatek/section-length image section)
         (mut ready) false]
     (block :result
-      (for attempt (range 0 20)
+      (for [attempt (range 0 20)]
         (store-byte! bytes 8 0)
         (copy-to-dma! (+ bytes 9) image descriptor 52)
         (case (wmt-command! rings slot control bytes 1 0 53)
@@ -210,13 +210,13 @@
                             (image (slice u8))] (-> bool)
   (block :result
     (let [(mut uploaded) 0]
-      (for section (range 0 (mediatek/sections image))
+      (for [section (range 0 (mediatek/sections image))]
         (when (> (mediatek/section-length image section) 0)
           (let [sent (download-section! rings slot control bytes image section)]
             (when (< sent 0) (return-from :result false))
             (set! uploaded (+ uploaded sent)))))
       (serial/text! "MediaTek firmware bytes uploaded (hex): 0x")
-      (for i (range 0 4)
+      (for [i (range 0 4)]
         (serial/hex! (cast u8 (>> uploaded (* (- 3 i) 8)))))
       (serial/text! "\n"))
     (delay! 100)
@@ -238,7 +238,7 @@
       (return-from :result 0))
     (let [event (+ bytes 512)
           (mut handle) (: 0 u32)]
-      (for i (range 0 8)
+      (for [i (range 0 8)]
         (when (not (hci-event! rings slot endpoint event))
           (return-from :result 0))
         (cond (and (= (byte-at event 0) 3)
@@ -316,7 +316,7 @@
     (let [(mut observed) false
           (mut timed-out) false
           event (+ bytes 512)]
-      (for attempt (range 0 8)
+      (for [attempt (range 0 8)]
         (when (not (hci-event! rings slot endpoint event))
           (set! timed-out true)
           (break))
@@ -351,13 +351,13 @@
                   (key (slice u8))
                   (block u64)
                   (output u64)] (-> bool)
-  (for i (range 0 16)
+  (for [i (range 0 16)]
     (store-byte! bytes (+ 3 i) (get key (- 15 i)))
     (store-byte! bytes (+ 19 i) (cast u8 (byte-at block (cast u64 (- 15 i))))))
   (if (and (hci-command! rings slot control endpoint bytes 0x2017 32)
            (= (byte-at (+ bytes 512) 1) 20))
       (do
-        (for i (range 0 16)
+        (for [i (range 0 16)]
           (store-byte! output
                        i
                        (cast u8 (byte-at (+ bytes 518) (cast u64 (- 15 i))))))
@@ -366,7 +366,7 @@
 
 (defn double-cmac-key! [(base u64)] (-> void)
   (let [(mut carry) (: 0 u8)]
-    (for i (range 0 16)
+    (for [i (range 0 16)]
       (let [at (- 15 i)
             value (cast u8 (byte-at base (cast u64 at)))]
         (store-byte! base at (| (<< value 1) carry))
@@ -406,7 +406,7 @@
         (when (not full) (double-cmac-key! subkey))
         (let [(mut offset) 0]
           (while (<= offset last)
-            (for i (range 0 16)
+            (for [i (range 0 16)]
               (let [index (+ offset i)
                     value
                       (cond (< index size) (get message index)
@@ -597,7 +597,7 @@
                       (endpoint (ptr TransferEndpoint))
                       (bytes u64)] (-> void)
   (let [event (+ bytes 512)]
-    (for i (range 3 35) (store-byte! bytes i 0))
+    (for [i (range 3 35)] (store-byte! bytes i 0))
     ; AES-128 all-zero key and block known-answer test. HCI carries the
     ; resulting 128-bit value least significant octet first.
     (when (and (hci-command! rings slot control endpoint bytes 0x2017 32)
@@ -620,7 +620,7 @@
         (when (hci-command! rings slot control endpoint bytes 0x2025 0)
           (block
             :done
-              (for i (range 0 8)
+              (for [i (range 0 8)]
                 (when (not (hci-event! rings slot endpoint event))
                   (return-from :done (do)))
                 (when (and (= (byte-at event 0) 0x3e)
@@ -861,15 +861,15 @@
   (-> bool)
   (if mouse
       (and (>= (len report) 3) (<= (len report) 4)
-           (input/enqueue! (input/Event/Pointer (signed-byte (get report 1))
+           (input/enqueue! (input/Event::Pointer (signed-byte (get report 1))
                                           (signed-byte (get report 2))
                                           (& (get report 0) 7))))
       (let [presses (keyboard/apply-boot-report! keys report)
             (mut delivered) false]
-        (for i (range 0 6)
+        (for [i (range 0 6)]
           (when (!= (& presses (<< (: 1 u8) (cast u8 i))) 0)
             (set! delivered
-                  (or (input/enqueue! (input/Event/Key (get report (+ i 2)) (get report 0)))
+                  (or (input/enqueue! (input/Event::Key (get report (+ i 2)) (get report 0)))
                       delivered))))
         delivered)))
 
@@ -1070,7 +1070,7 @@
                    (not (.live-connected link)))
           (set! (.live-rearm link) true)
           (set! (.live-retry-at link) (clock/deadline 1000))))
-      (for i (range 0 4)
+      (for [i (range 0 4)]
         (when (= (.event-pending link) 0) (queue-event! rings link))
         (when (= (.acl-pending link) 0) (queue-acl! rings link))
         (when (or (= (.event-pending link) 0) (= (.acl-pending link) 0))
@@ -1103,7 +1103,7 @@
   (let [length (len report) slot (.count pending)]
     (when (and (> length 0) (<= length 64) (< slot 8))
       (let [dest (index (cast (ptr u8) (field pending data)) (* slot 64))]
-        (for i (range 0 length) (store! (index dest i) (get report i)))
+        (for [i (range 0 length)] (store! (index dest i) (get report i)))
         (store! (index (cast (ptr i64) (field pending lengths)) slot) length)
         (set! (.count pending) (+ slot 1))))))
 
@@ -1116,7 +1116,7 @@
             peer (if mouse (field link mouse) (field link keyboard))
             bytes (cast (ptr u8) (field pending data))
             lengths (cast (ptr i64) (field pending lengths))]
-        (for i (range 0 (.count pending))
+        (for [i (range 0 (.count pending))]
           (accept-peer-report! peer (slice::new (index bytes (* i 64)) (load (index lengths i))) mouse))
         true)))
 
@@ -1129,7 +1129,7 @@
     (store-byte! bytes 12 0)
     (when (not (send-att! rings slot acl-out bytes handle 5))
       (return-from :result (SubscriptionFailed)))
-    (for i (range 0 9)
+    (for [i (range 0 9)]
       (let [length (receive-acl! rings slot acl-in bytes handle)
             packet (slice::new (cast (ptr u8) (+ bytes 1024)) (cast i64 length))
             pdu (le/channel-pdu packet handle 4)]
@@ -1155,7 +1155,7 @@
                            (bytes u64) (handle u32) (found (ptr le/HidCharacteristics))
                            (events (ptr TransferEndpoint)) (descriptor (slice u8))] (-> bool)
   (block :result
-    (for i (range 0 (.report-count found))
+    (for [i (range 0 (.report-count found))]
       (let [report (le/report-characteristic found i)
             value (.value report)
             end (.end report)
@@ -1219,7 +1219,7 @@
               "Bluetooth boot HID connected to desktop"
               "Bluetooth HID endpoint limits exceeded")))
       (let [(mut keys) (zeroed keyboard/State)]
-        (for i (range 0 8)
+        (for [i (range 0 8)]
           (let [length (receive-acl! rings slot acl-in bytes handle)]
             (when (= length 0) (break))
             (let [report
@@ -1228,7 +1228,7 @@
                                      handle
                                      value)]
               (when (accept-report! (mut keys) report mouse)
-                (when mouse (input/enqueue! (input/Event/Pointer 0 0 0)))
+                (when mouse (input/enqueue! (input/Event::Pointer 0 0 0)))
                 (return-from
                   :result "Bluetooth boot HID report queued to desktop")))))))
     "Bluetooth boot HID subscribed; no input report received"))
@@ -1332,12 +1332,12 @@
   (slice::new (cast (ptr u8) address) length))
 
 (defn reverse-bytes! [(destination u64) (source (slice u8))] (-> void)
-  (for i (range 0 (len source))
+  (for [i (range 0 (len source))]
     (store-byte! destination i (get source (- (- (len source) 1) i)))))
 
 (defn secure-equal? [(left (slice u8)) (right (slice u8))] (-> bool)
   (let [(mut difference) (: 0 u8)]
-    (for i (range 0 (len left))
+    (for [i (range 0 (len left))]
       (set! difference (| difference (^ (get left i) (get right i)))))
     (= difference 0)))
 
@@ -1351,7 +1351,7 @@
                        (bytes u64) (handle u32) (opcode u8) (length i64) (end u64)]
   (-> (slice u8))
   (block :result
-    (for attempt (range 0 2)
+    (for [attempt (range 0 2)]
       (let [count (receive-acl-until! rings slot endpoint bytes handle end)
             pdu (le/channel-pdu (dma-view (+ bytes 1024) (cast i64 count)) handle 6)]
         (when (and (= (len pdu) length) (= (get pdu 0) opcode))
@@ -1371,7 +1371,7 @@
                       (events (ptr TransferEndpoint)) (bytes u64)
                       (destination u64) (blocks i64)] (-> bool)
   (block :result
-    (for i (range 0 blocks)
+    (for [i (range 0 blocks)]
       (when (not (and (hci-command! rings slot control events bytes 0x2018 0)
                       (= (byte-at (+ bytes 512) 1) 12)))
         (return-from :result false))
@@ -1385,12 +1385,12 @@
   (block :result
     (store-byte! bytes 3 (cast u8 handle))
     (store-byte! bytes 4 (cast u8 (>> handle 8)))
-    (for i (range 5 15) (store-byte! bytes i 0))
+    (for [i (range 5 15)] (store-byte! bytes i 0))
     (reverse-bytes! (+ bytes 15) ltk)
     (when (not (hci-command! rings slot control events bytes 0x2019 28))
       (return-from :result false))
     (let [event (+ bytes 512)]
-      (for i (range 0 16)
+      (for [i (range 0 16)]
         (when (not (hci-event! rings slot events event))
           (return-from :result false))
         (when (and (or (and (= (byte-at event 0) 8) (= (byte-at event 1) 4))
@@ -1403,7 +1403,7 @@
 (defn display-passkey! [(passkey u32)] (-> void)
   (serial/text! "Type the Bluetooth passkey on the keyboard and press Enter: ")
   (let [(mut divisor) (: 100000 u32)]
-    (for i (range 0 6)
+    (for [i (range 0 6)]
       (serial/write! (+ 48 (cast u8 (% (/ passkey divisor) 10))))
       (set! divisor (/ divisor 10))))
   (serial/text! "\n")
@@ -1412,7 +1412,7 @@
 (defn random-passkey! [(rings (ptr Rings)) (slot u32) (control (ptr ControlRing))
                        (events (ptr TransferEndpoint)) (bytes u64) (random u64)] (-> u32)
   (block :result
-    (for i (range 0 8)
+    (for [i (range 0 8)]
       (when (not (random-bytes! rings slot control events bytes random 1))
         (break))
       (let [value (read32 random)]
@@ -1453,7 +1453,7 @@
                        (local-key u64) (remote-key u64) (na u64) (nb u64)
                        (confirm u64) (check u64) (passkey u32)] (-> bool)
   (block :result
-    (for round (range 0 20)
+    (for [round (range 0 20)]
       (let [z (cast u8 (| (>> passkey (cast u32 round)) 0x80))
             wait-ms (if (= round 0) (: 30000 u64) (: 500 u64))]
         (when (not (and (random-bytes! rings slot control events bytes na 2)
@@ -1516,7 +1516,7 @@
       (store-byte! local-address 0 0)
       (reverse-bytes! (+ local-address 1) (dma-view (+ event 6) 6))
       (store-byte! remote-address 0 (cast u8 (& (>> peer 48) 1)))
-      (for i (range 0 6)
+      (for [i (range 0 6)]
         (store-byte! remote-address (+ i 1) (cast u8 (>> peer (cast u64 (* (- 5 i) 8))))))
       (when (not (and (random-bytes! rings slot control events bytes private 4)
                       (p256/public-key! (dma-view private 32) (cast (ptr u8) local-key))))
@@ -1547,7 +1547,7 @@
           (store-byte! bytes 9 3)
           (send-smp! rings slot acl-out bytes handle 2)
           (return-from :result false))
-        (for i (range 0 3)
+        (for [i (range 0 3)]
           (primitive/volatile-store! (index io i) (get response (- 2 i)))))
       (store-byte! bytes 8 0x0c)
       (reverse-bytes! (+ bytes 9) (dma-view local-key 32))
@@ -1563,12 +1563,12 @@
                                             (dma-view private 32)
                                             (cast (ptr u8) shared))))
           (return-from :result false)))
-      (for i (range 0 16) (store-byte! r i 0))
+      (for [i (range 0 16)] (store-byte! r i 0))
       (let [verified
               (if keyboard-pairing
                   (let [passkey (random-passkey! rings slot control events bytes confirm)]
                     (when (= passkey input/NO-PASSKEY) (return-from :result false))
-                    (for i (range 0 4)
+                    (for [i (range 0 4)]
                       (store-byte! r (- 15 i) (cast u8 (>> passkey (cast u32 (* i 8))))))
                     (display-passkey! passkey)
                     (let [accepted (passkey-rounds! rings slot control events acl-in acl-out bytes handle
@@ -1606,12 +1606,12 @@
           (when (and encrypted bonded)
             (let [bond (mouse-bond)
                   saved (cast (ptr u8) (field bond key))]
-              (for i (range 0 16) (store! (index saved i) (get ltk i)))
+              (for [i (range 0 16)] (store! (index saved i) (get ltk i)))
               (set! (.peer bond) peer)))
           encrypted)))))
 
 (defn hci-address! [(bytes u64) (peer u64)] (-> void)
-  (for i (range 0 6)
+  (for [i (range 0 6)]
     (store-byte! bytes (+ i 3) (cast u8 (>> peer (cast u64 (* i 8)))))))
 
 (defn classic-bond [] (-> (ptr PeerKey))
@@ -1640,7 +1640,7 @@
           (mut have-key) false
           (mut pending) (zeroed (array u8 16))
           key (cast (ptr u8) (mut pending))]
-      (defer (for i (range 0 16) (primitive/volatile-store! (index key i) (: 0 u8))))
+      (defer (for [i (range 0 16)] (primitive/volatile-store! (index key i) (: 0 u8))))
       (while (not (clock/expired? end))
         (when (not (hci-event-until! rings slot events event end)) (break))
         (let [code (byte-at event 0)
@@ -1652,7 +1652,7 @@
                     (when (and ok have-key)
                       (let [bond (classic-bond)
                             saved (cast (ptr u8) (field bond key))]
-                        (for i (range 0 16) (store! (index saved i) (load (index key i))))
+                        (for [i (range 0 16)] (store! (index saved i) (load (index key i))))
                         (set! (.peer bond) peer)))
                     (return-from :result ok))
                 (and (= code 0x36) (= size 7) (classic/peer-matches? data 3 peer)
@@ -1664,10 +1664,10 @@
                     (let [bond (classic-bond)]
                       (if (= (.peer bond) peer)
                           (let [saved (cast (ptr u8) (field bond key))]
-                            (for i (range 0 16)
+                            (for [i (range 0 16)]
                               (store-byte! bytes (+ 9 i) (load (index saved i))))
                             (set! reused (hci-command! rings slot control events bytes 0x040b 22))
-                            (for i (range 9 25) (store-byte! bytes i 0))
+                            (for [i (range 9 25)] (store-byte! bytes i 0))
                             (when (not reused) (break)))
                           (when (not (hci-command! rings slot control events bytes 0x040c 6))
                             (break)))))
@@ -1675,7 +1675,7 @@
                   (let [kind (get data 24)]
                     ; Legacy combination key or authenticated SSP keys.
                     (when (or (= kind 0) (= kind 5) (= kind 8))
-                      (for i (range 0 16)
+                      (for [i (range 0 16)]
                         (store! (index key i) (get data (+ 8 i))))
                       (set! have-key true)))
                 (and addressed (= code 0x31) (= size 6))
@@ -1695,9 +1695,9 @@
                     (when (= passkey input/NO-PASSKEY) (break))
                     (hci-address! bytes peer)
                     (store-byte! bytes 9 6)
-                    (for i (range 10 26) (store-byte! bytes i 0))
+                    (for [i (range 10 26)] (store-byte! bytes i 0))
                     (let [(mut remaining) passkey]
-                      (for i (range 0 6)
+                      (for [i (range 0 6)]
                         (store-byte! bytes (- 15 i) (+ 48 (cast u8 (% remaining 10))))
                         (set! remaining (/ remaining 10))))
                     (display-passkey! passkey)
@@ -1885,7 +1885,7 @@
                                 total (+ option-bytes part-bytes)]
                             (when (or (> flags 1) (> total 256))
                               (return-from :result 0))
-                            (for i (range 0 part-bytes)
+                            (for [i (range 0 part-bytes)]
                               (store! (index options-buffer (+ option-bytes i)) (get data (+ 4 i))))
                             (if (= flags 1)
                                 (do
@@ -1938,7 +1938,7 @@
                               (adopt-input! events acl-in handle 0x41 false (None) true)))
                 (return-from :result false))
               (let [keyboard (field (hid-link) keyboard)]
-                (for i (range 0 reports)
+                (for [i (range 0 reports)]
                   (when (accept-report! (field keyboard keys) (slice::new (index saved (* i 8)) 8) false)
                     (set! (.observed keyboard) true))))
               (return-from :result true))
@@ -1946,7 +1946,7 @@
               (when (= (len report) 8)
                 ; Keep the last state if the device sends a burst before ACK.
                 (let [position (if (< reports 8) reports 7)]
-                  (for i (range 0 8)
+                  (for [i (range 0 8)]
                     (store! (index saved (+ (* position 8) i)) (get report i)))
                   (when (< reports 8) (set! reports (+ reports 1))))))))))
     false))
@@ -1955,7 +1955,7 @@
                   (bytes u64) (handle u32) (encrypted bool)] (-> u32)
   (block :result
     (let [end (clock/deadline 500)]
-      (for attempt (range 0 2)
+      (for [attempt (range 0 2)]
         (let [length (receive-acl-until! rings slot endpoint bytes handle end)
               packet (dma-view (+ bytes 1024) (cast i64 length))
               mtu (le/mtu-response packet handle)]
@@ -1987,7 +1987,7 @@
     (write32! (+ bytes 3) 0x00100010)
     (store-byte! bytes 7 0)
     (store-byte! bytes 8 (cast u8 (& (>> peer 48) 1)))
-    (for i (range 0 6)
+    (for [i (range 0 6)]
       (store-byte! bytes (+ i 9) (cast u8 (>> peer (cast u64 (* i 8))))))
     (store-byte! bytes 15 0)
     (write32! (+ bytes 16) 0x00280018)
@@ -2006,7 +2006,7 @@
                              (encrypt-with-mouse-bond! rings slot control events bytes handle)
                              (secure-connection! rings slot control events acl-in acl-out bytes handle peer)))]
           (when secure
-            (for offset (range 0 3072) (store-byte! bytes offset 0)))
+            (for [offset (range 0 3072)] (store-byte! bytes offset 0)))
           (let [result
                   (cond (and secure (not encrypted)) "Bluetooth LE Secure Connections failed"
                         :else
@@ -2046,8 +2046,8 @@
             authenticated (classic-authentication! rings slot control events bytes handle peer)]
         (input/show-passkey! input/NO-PASSKEY)
         ; Clear the key notification and temporary command bytes.
-        (for offset (range 0 1024) (store-byte! bytes offset 0))
-        (for offset (range 2560 2568) (store-byte! bytes offset 0))
+        (for [offset (range 0 1024)] (store-byte! bytes offset 0))
+        (for [offset (range 2560 2568)] (store-byte! bytes offset 0))
         (let [result
                 (cond (not authenticated)
                         (do (clear-classic-bond! peer) "Bluetooth Classic keyboard authentication failed")
@@ -2116,7 +2116,7 @@
             (when (and (= (byte-at event 0) 1) (= size 1))
               (when (or (!= (byte-at event 2) 0) ambiguous) (return-from :result 0))
               (when (and (= peer 0) (not overflow))
-                (for i (range 0 count)
+                (for [i (range 0 count)]
                   (let [probe (load (index probes i))]
                     (when (resolve-keyboard-name! rings link probe)
                       (when (!= peer 0) (return-from :result 0))
@@ -2127,12 +2127,12 @@
               (set! peer candidate))
             (when (and (= peer 0) (not overflow) (> size 0)
                        (or (= (byte-at event 0) 0x22) (= (byte-at event 0) 0x2f)))
-              (for i (range 0 (cast i64 (byte-at event 2)))
+              (for [i (range 0 (cast i64 (byte-at event 2)))]
                 (match (classic/inquiry-name-probe data i)
                   (None [] (continue))
                   (Some [probe]
                     (let [(mut known) false]
-                      (for j (range 0 count)
+                      (for [j (range 0 count)]
                         (when (= (.peer (index probes j)) (.peer probe)) (set! known true)))
                       (when (not known)
                         (if (= count 4)
@@ -2176,7 +2176,7 @@
     (let [bytes (.bytes link)]
       (when (.live-enabled link) (return-from :result "Bluetooth live probe available"))
       ; Connectable legacy advertising with the public address on all channels.
-      (for i (range 3 35) (store-byte! bytes i 0))
+      (for [i (range 3 35)] (store-byte! bytes i 0))
       (write32! (+ bytes 3) 0x00a000a0)
       (store-byte! bytes 16 7)
       (when (not (discovery-command! rings link 0x2006 15))

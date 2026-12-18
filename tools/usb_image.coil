@@ -11,18 +11,18 @@
 (const LAST-SECTOR (- (/ IMAGE-BYTES SECTOR) 1))
 
 (defn write-le! [(disk (ptr u8)) (offset i64) (bytes i64) (value u64)] (-> void)
-  (for i (range 0 bytes)
+  (for [i (range 0 bytes)]
     (store! (index disk (+ offset i)) (cast u8 (>> value (cast u64 (* 8 i)))))))
 
 (defn copy-bytes! [(disk (ptr u8)) (offset i64) (data (slice u8))] (-> void)
-  (for i (range 0 (len data))
+  (for [i (range 0 (len data))]
     (store! (index disk (+ offset i)) (get data i))))
 
 (defn crc32 [(data (slice u8))] (-> u32)
   (let [(mut crc) (: 0xffffffff u32)]
-    (for byte data
+    (for [byte data]
       (set! crc (^ crc (cast u32 byte)))
-      (for bit (range 0 8)
+      (for [bit (range 0 8)]
         (set! crc (^ (>> crc 1) (if (= (& crc 1) 0) (: 0 u32) 0xedb88320)))))
     (^ crc 0xffffffff)))
 
@@ -35,10 +35,10 @@
 (defn write-guid! [(disk (ptr u8)) (offset i64) (guid (slice u8))] (-> bool)
   (block :result
     (when (!= (len guid) 36) (return-from :result false))
-    (for separator (: [8 13 18 23] (slice i64))
+    (for [separator (: [8 13 18 23] (slice i64))]
       (when (!= (get guid separator) 45) (return-from :result false)))
     (let [positions (: [6 4 2 0 11 9 16 14 19 21 24 26 28 30 32 34] (slice i64))]
-      (for i (range 0 16)
+      (for [i (range 0 16)]
         (let [at (get positions i)
               high (digit (get guid at))
               low (digit (get guid (+ at 1)))]

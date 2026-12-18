@@ -34,7 +34,7 @@
                   (when (or (!= offset (.received transfer))
                             (> count (- (.size transfer) (.received transfer))))
                     (return-from :result 0x07))
-                  (for i (range 0 count)
+                  (for [i (range 0 count)]
                     (store! (index bytes (+ offset i)) (get command (+ i 3))))
                   (set! (.received transfer) (+ offset count))
                   0))
@@ -59,7 +59,7 @@
                     (let [(mut result) (zeroed (array u8 16))
                           bytes (cast (ptr u8) (mut result))
                           digits "0123456789ABCDEF"]
-                      (for i (range 0 16)
+                      (for [i (range 0 16)]
                         (store! (index bytes i)
                                 (get digits (cast i64 (& (>> value (cast u64 (* (- 15 i) 4))) 15)))))
                       (debug/note! "Live probe result")

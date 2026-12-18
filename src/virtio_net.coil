@@ -191,7 +191,7 @@
         (when (not (negotiate! common))
           (reset! common)
           (return-from :result false))
-        (for i (range 0 8192) (put8! (+ dma (cast u64 i)) 0))
+        (for [i (range 0 8192)] (put8! (+ dma (cast u64 i)) 0))
         (let [rx-notify (queue! common notify notify-length multiplier 0 dma)
               tx-notify
                 (queue! common notify notify-length multiplier 1 (+ dma 4096))]
@@ -202,7 +202,7 @@
           (set! (.tx device) (+ dma 4096))
           (set! (.rx-notify device) rx-notify)
           (set! (.tx-notify device) tx-notify)
-          (for i (range 0 6)
+          (for [i (range 0 6)]
             (store! (index (cast (ptr u8) (field device address)) i)
                     (mmio8 (+ config (cast u64 i)))))
           (put8! (+ common 20) 15)
@@ -255,8 +255,8 @@
   (if (or (< length 14) (> length FRAME-LIMIT) (not (wait-tx! device)))
       false
       (let [page (.tx device)]
-        (for i (range 0 NET-HEADER) (put8! (+ page BUFFER (cast u64 i)) 0))
-        (for i (range 0 length)
+        (for [i (range 0 NET-HEADER)] (put8! (+ page BUFFER (cast u64 i)) 0))
+        (for [i (range 0 length)]
           (put8! (+ page BUFFER NET-HEADER (cast u64 i)) (load (index bytes i))))
         (set! (.tx-seen device) (+ (.tx-seen device) 1))
         (queue-buffer! page

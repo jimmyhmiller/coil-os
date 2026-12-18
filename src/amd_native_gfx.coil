@@ -44,7 +44,7 @@
   (load (cube-address)))
 
 (defn copy-frame! [(front (ptr u32)) (source (ptr u32))] (-> void)
-  (for i (range 0 (* cube/WIDTH cube/HEIGHT))
+  (for [i (range 0 (* cube/WIDTH cube/HEIGHT))]
     (store! (index front i) (primitive/volatile-load u32 (index source i)))))
 
 (defn publish-cube! [(address u64)] (-> void)
@@ -54,11 +54,11 @@
 
 (defn render-error [(result cube/RenderResult)] (-> (slice u8))
   (match result
-    (cube/RenderResult/Verified [] "")
-    (cube/RenderResult/InvalidShader [] "Radeon cube shader or dispatch parameters invalid")
-    (cube/RenderResult/RingRejected [] "Radeon ring rejected the cube dispatch")
-    (cube/RenderResult/FenceTimeout [] "Radeon cube completion fence timed out")
-    (cube/RenderResult/PixelMismatch [] "Radeon cube finished but pixel readback differed")))
+    (cube/RenderResult::Verified [] "")
+    (cube/RenderResult::InvalidShader [] "Radeon cube shader or dispatch parameters invalid")
+    (cube/RenderResult::RingRejected [] "Radeon ring rejected the cube dispatch")
+    (cube/RenderResult::FenceTimeout [] "Radeon cube completion fence timed out")
+    (cube/RenderResult::PixelMismatch [] "Radeon cube finished but pixel readback differed")))
 
 (defn drain! [(packets (ptr pm4/Ring))] (-> bool)
   (block :result
@@ -110,12 +110,12 @@
   (let [from (cast (ptr u32) (primitive/alloc-static (array u32 12288)))
         to (cast (ptr u32) (primitive/alloc-static (array u32 12288)))
         count (* cube/WIDTH cube/HEIGHT)]
-    (for i (range 0 count)
+    (for [i (range 0 count)]
       (store! (index from i) (cast u32 (+ i 0x550000))))
     (copy-frame! to from)
     (clear-memory! (cast u64 from) cube/OUTPUT-BYTES)
     (block :result
-      (for i (range 0 count)
+      (for [i (range 0 count)]
         (when (!= (load (index to i)) (cast u32 (+ i 0x550000)))
           (return-from :result false)))
       true)))
@@ -129,7 +129,7 @@
 
 (defn clear-memory! [(address u64) (count u64)] (-> void)
   (let [words (cast (ptr u64) address)]
-    (for i (range 0 (cast i64 (/ count 8)))
+    (for [i (range 0 (cast i64 (/ count 8)))]
       (primitive/volatile-store! (index words i) (: 0 u64)))))
 
 (defn flush-hub! [(mmio (ptr u32)) (words u64) (registers hub/Registers)
@@ -139,10 +139,10 @@
       (do
         (debug/note! (if memory-hub "HDP flushed before MMHUB VMID0" "HDP flushed before GFXHUB VMID0"))
         (match (hub/flush-vmid0! mmio words registers GPU-TIMEOUT-US)
-          (hub/FlushResult/Flushed [] "")
-          (hub/FlushResult/InvalidEngine [] "Radeon VM invalidation engine unavailable")
-          (hub/FlushResult/SemaphoreTimeout [] "Radeon MMHUB engine 17 semaphore timed out")
-          (hub/FlushResult/AckTimeout [request ack]
+          (hub/FlushResult::Flushed [] "")
+          (hub/FlushResult::InvalidEngine [] "Radeon VM invalidation engine unavailable")
+          (hub/FlushResult::SemaphoreTimeout [] "Radeon MMHUB engine 17 semaphore timed out")
+          (hub/FlushResult::AckTimeout [request ack]
             (let [(mut buffer) (zeroed (array u8 64))
                   out (cast (ptr u8) (mut buffer))
                   req-end (format-fault! out 0 "Engine 17 REQ " request)
@@ -181,9 +181,9 @@
 (defn format-fault! [(out (ptr u8)) (at i64) (label (slice u8)) (status u32)] (-> i64)
   (let [digits "0123456789ABCDEF"
         number (+ at (len label))]
-    (for i (range 0 (len label))
+    (for [i (range 0 (len label))]
       (store! (index out (+ at i)) (get label i)))
-    (for i (range 0 8)
+    (for [i (range 0 8)]
       (let [digit (& (>> status (cast u32 (* (- 7 i) 4))) 15)]
         (store! (index out (+ number i)) (get digits (cast i64 digit)))))
     (+ number 8)))
@@ -287,7 +287,7 @@
                                      :capacity (cast u32 (/ GFX-RING-BYTES 4))
                                      :consumer (cast (ptr u32) backing) :retired (None)
                                      :producer-writeback (cast (ptr u64) (+ backing PRODUCER-OFFSET))
-                                     :write-pointer (pm4/WritePointer/Doorbell (mes/doorbell-pointer doorbells))
+                                     :write-pointer (pm4/WritePointer::Doorbell (mes/doorbell-pointer doorbells))
                                      :producer 0))
               packets (cast (ptr pm4/Ring) (field (mut state) packets))
               (mut compute-packets) (mes/compute-ring (+ cpu workspace) doorbells)
@@ -339,20 +339,20 @@
 
 (defn wake! [(window u64) (bytes u64)] (-> (slice u8))
   (match (gfx/read-discovery! window bytes)
-    (gfx/Discovery/Unavailable [reason] reason)
-    (gfx/Discovery/Read [table _]
+    (gfx/Discovery::Unavailable [reason] reason)
+    (gfx/Discovery::Read [table _]
       (smu/hold-graphics-awake! (cast (ptr u32) window) (/ bytes 4) table))))
 
 (defn enable-imu! [(window u64) (bytes u64)] (-> (slice u8))
   (match (gfx/read-discovery! window bytes)
-    (gfx/Discovery/Unavailable [reason] reason)
-    (gfx/Discovery/Read [table _]
+    (gfx/Discovery::Unavailable [reason] reason)
+    (gfx/Discovery::Read [table _]
       (smu/enable-graphics-imu! (cast (ptr u32) window) (/ bytes 4) table))))
 
 (defn firmware-diagnostic! [(window u64) (bytes u64)] (-> (slice u8))
   (match (gfx/read-discovery! window bytes)
-    (gfx/Discovery/Unavailable [reason] reason)
-    (gfx/Discovery/Read [table _]
+    (gfx/Discovery::Unavailable [reason] reason)
+    (gfx/Discovery::Read [table _]
       (match (cp/registers (cast (ptr u32) window) (/ bytes 4) table)
         (None [] "Radeon firmware status registers unavailable")
         (Some [registers]
@@ -367,10 +367,10 @@
 (defn wait-firmware! [(window u64) (bytes u64) (milliseconds u64)] (-> cp/FirmwareState)
   (block :result
     (match (gfx/read-discovery! window bytes)
-      (gfx/Discovery/Unavailable [_] (cp/FirmwareState/Unreadable))
-      (gfx/Discovery/Read [table _]
+      (gfx/Discovery::Unavailable [_] (cp/FirmwareState::Unreadable))
+      (gfx/Discovery::Read [table _]
         (match (cp/registers (cast (ptr u32) window) (/ bytes 4) table)
-          (None [] (cp/FirmwareState/Unreadable))
+          (None [] (cp/FirmwareState::Unreadable))
           (Some [registers] (cp/wait-ready! registers milliseconds)))))))
 
 (defn test-ring! [(window u64) (length u64) (reserved (Option u64))
@@ -380,8 +380,8 @@
     (when (not (psp-device/scratch-available?))
       (return-from :result "Native Radeon VRAM already assigned to a GPU queue"))
     (match (gfx/read-discovery! window length)
-      (gfx/Discovery/Unavailable [reason] reason)
-      (gfx/Discovery/Read [table vram-bytes]
+      (gfx/Discovery::Unavailable [reason] reason)
+      (gfx/Discovery::Read [table vram-bytes]
         (let [mmio (cast (ptr u32) window)
               words (/ length 4)
               cp (match (cp/registers mmio words table)

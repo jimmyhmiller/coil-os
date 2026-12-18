@@ -61,7 +61,7 @@
 ; v11_compute_mqd and v11_gfx_mqd from Linux's v11_structs.h share
 ; these hardware queue offsets. Each descriptor has 512 dwords.
 (defn queue-mqd! [(out (ptr u32)) (queue Queue) (control u32) (quantum u32)] (-> void)
-  (for i (range 0 512) (wt! out i 0))
+  (for [i (range 0 512)] (wt! out i 0))
   (pair! out 128 (.mqd queue))
   (wt! out 130 1)
   (wt! out 135 quantum)
@@ -97,7 +97,7 @@
   (pair! out 5 (.wptr queue)))
 
 (defn frame! [(out (ptr u32)) (opcode u32)] (-> void)
-  (for i (range 0 FRAME-WORDS) (wt! out i 0))
+  (for [i (range 0 FRAME-WORDS)] (wt! out i 0))
   (wt! out 0 (| 0x40001 (<< opcode 4))))
 
 (defn add-legacy-queue! [(out (ptr u32)) (queue Queue) (type u32)] (-> void)
@@ -109,7 +109,7 @@
   (wt! out 36 0x2000)) ; map_legacy_kq, i.e. a kernel queue managed by MES.
 
 (defn resource-bases! [(out (ptr u32)) (word i64) (ip discovery/IpBlock)] (-> void)
-  (for i (range 0 5)
+  (for [i (range 0 5)]
     (match (discovery/register-base ip i)
       (Some [base] (wt! out (+ word i) (cast u32 base)))
       (None [] (do)))))
@@ -121,10 +121,10 @@
     (wt! out 2 0xff00)
     (wt! out 3 0x1000)
     ; Strix Halo queue availability as reported by the Linux driver.
-    (for i (range 5 9) (wt! out i 0xc))
+    (for [i (range 5 9)] (wt! out i 0xc))
     (wt! out 13 2)
     (wt! out 15 0xfc)
-    (for i (range 0 5) (wt! out (+ 17 i) (+ 0x800 (cast u32 (* i 2)))))
+    (for [i (range 0 5)] (wt! out (+ 17 i) (+ 0x800 (cast u32 (* i 2)))))
     (pair! out 22 context)
     (pair! out 24 query)
     (match (discovery/find-ip table 0 11 0)
@@ -172,7 +172,7 @@
     (cache/synchronize! (+ wb 0x100) 8)
     (pair! packet status-word (+ wb-gpu 0x100))
     (pair! packet (+ status-word 2) 1)
-    (for i (range 0 FRAME-WORDS) (wt! destination i (rd packet i)))
+    (for [i (range 0 FRAME-WORDS)] (wt! destination i (rd packet i)))
     (frame! query 11)
     (pair! query 2 (+ wb-gpu 0x140))
     (pair! query 4 sequence)
@@ -260,7 +260,7 @@
                                     :capacity (cast u32 (/ KIQ-BYTES 4))
                                     :consumer (cast (ptr u32) (+ cpu WRITEBACK)) :retired (None)
                                     :producer-writeback (cast (ptr u64) (+ cpu WRITEBACK 0x40))
-                                    :write-pointer (pm4/WritePointer/Doorbell (cast (ptr u64) (+ doorbells (cast u64 (* 4 KIQ-DOORBELL)))))
+                                    :write-pointer (pm4/WritePointer::Doorbell (cast (ptr u64) (+ doorbells (cast u64 (* 4 KIQ-DOORBELL)))))
                                     :producer 0)]
         (compute-mqd! (cast (ptr u32) (+ cpu KIQ-MQD)) kq (+ gpu KIQ-EOP))
         (compute-mqd! (cast (ptr u32) (+ cpu SCHED-MQD)) sq (+ gpu SCHED-EOP))
@@ -326,7 +326,7 @@
             :capacity (cast u32 (/ COMPUTE-BYTES 4))
             :consumer (cast (ptr u32) (+ cpu WRITEBACK compute-ready-offset)) :retired (Some (: 0 u32))
             :producer-writeback (cast (ptr u64) (+ cpu WRITEBACK 0x240))
-            :write-pointer (pm4/WritePointer/Doorbell (cast (ptr u64) (+ doorbells (cast u64 (* COMPUTE-DOORBELL 4)))))
+            :write-pointer (pm4/WritePointer::Doorbell (cast (ptr u64) (+ doorbells (cast u64 (* COMPUTE-DOORBELL 4)))))
             :producer 0))
 
 (defn start-compute! [(registers cp/Registers) (hdp hub/HdpRegisters)
