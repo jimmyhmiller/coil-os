@@ -9,6 +9,7 @@
 (import "clock" :as clock)
 (import "display" :as display)
 (import "dma-cache" :as cache)
+(import "frame-times" :as frame-times)
 
 (export MEMORY-BYTES Queue verify-drawing! start! active? advance-cube! frame-duration verify!)
 
@@ -127,6 +128,7 @@
     (if (= (primitive/volatile-load u32 (cast (ptr u32) fence)) (.sequence compositor))
         (do
           (set! (.duration compositor) (- (clock/microseconds) (.began compositor)))
+          (frame-times/gpu! (.duration compositor))
           (pm4/retire-through! (.ring queue) (.start compositor))
           true)
         false)))
@@ -241,6 +243,7 @@
                        :address (+ (.memory-gpu queue) PROGRAM-BYTES)
                        :target (fnptr-of target!) :pitch (display/scanout-stride)
                        :submit (fnptr-of submit!) :poll (fnptr-of poll!)))
+      (frame-times/reset!)
       "The GPU draws the desktop")))
 
 ; Check the packets without a GPU.

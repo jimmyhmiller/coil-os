@@ -22,6 +22,7 @@
 (import "clock" :as clock)
 (import "desktop" :as desktop)
 (import "display" :as display)
+(import "frame-times" :as frame-times)
 (import "canvas" :as canvas)
 (import "amd-compositor" :as compositor)
 (import "linux-ne2k" :as linux-ne2k)
@@ -560,6 +561,8 @@
               (= command "usb") (wired/print!)
               (= command "frame") (do
                   (serial/text! (if timed (desktop/frame-timing!) "ACPI timer unavailable"))
+                  (serial/text! "\n")
+                  (serial/text! (frame-times/report))
                   (serial/text! "\n"))
               (= command "xhci-key")
                 (do
@@ -613,7 +616,7 @@
                   (serial/text! "\n"))
               (= command "") (do)
               (= command "help")
-                (serial/text! "gpu       Change the display palette\ngpu3d     Run a VirGL clear and verify GPU readback\ntriangle  Draw and verify a shaded 3D triangle\ncube      Start the rotating 3D cube\nusb       List the USB hubs and input devices in use\nframe     Time one redraw of the whole screen\nxhci      Test the first xHCI controller\nxhci-bt   Configure the Framework Bluetooth USB device\nxhci-key  Verify a USB keyboard A report\nbt-firmware  Validate the embedded MediaTek firmware image\nbt-secure TYPE ADDRESS  Connect an LE HID device with ephemeral pairing\nbt-passkey TYPE ADDRESS  Pair by typing a code on an LE keyboard\nbt-classic 0 ADDRESS  Pair a Classic HID keyboard\nbt-setup  Discover the Framework's Bluetooth keyboard and mouse\nradeon    Check the Strix Halo PCI function and VBIOS\nwifi      Show the Wi-Fi connection and the networks found\nwifi-rejoin  Leave the Wi-Fi network and join it again\nnet       Show network status\ndns HOST  Resolve an IPv4 address\nget HOST  Fetch / over HTTP\n")
+                (serial/text! "gpu       Change the display palette\ngpu3d     Run a VirGL clear and verify GPU readback\ntriangle  Draw and verify a shaded 3D triangle\ncube      Start the rotating 3D cube\nusb       List the USB hubs and input devices in use\nframe     Time one redraw of the whole screen, and report all frames so far\nxhci      Test the first xHCI controller\nxhci-bt   Configure the Framework Bluetooth USB device\nxhci-key  Verify a USB keyboard A report\nbt-firmware  Validate the embedded MediaTek firmware image\nbt-secure TYPE ADDRESS  Connect an LE HID device with ephemeral pairing\nbt-passkey TYPE ADDRESS  Pair by typing a code on an LE keyboard\nbt-classic 0 ADDRESS  Pair a Classic HID keyboard\nbt-setup  Discover the Framework's Bluetooth keyboard and mouse\nradeon    Check the Strix Halo PCI function and VBIOS\nwifi      Show the Wi-Fi connection and the networks found\nwifi-rejoin  Leave the Wi-Fi network and join it again\nnet       Show network status\ndns HOST  Resolve an IPv4 address\nget HOST  Fetch / over HTTP\n")
               (= command "gpu")
                 (if (and display-ready (desktop/toggle!))
                     (serial/text! "Display palette changed.\n")

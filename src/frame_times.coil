@@ -1,0 +1,60 @@
+;;; How long frames take, as an average and a worst case over many frames.
+(module frame-times)
+(import "coil.primitive" :as primitive)
+(import "bluetooth-debug" :as debug)
+(import "display" :as display)
+
+(export reset! cpu! gpu! report)
+
+; Enough frames for a first report in the log without being asked.
+(const REPORT-AFTER (: 1000 u64))
+
+(defstruct Meter [(count u64) (total u64) (worst u64)])
+
+(defstruct Times [(cpu Meter) (gpu Meter) (reported bool)])
+
+(defn times [] (-> (ptr Times))
+  (primitive/alloc-static Times))
+
+(defn add! [(meter (ptr Meter)) (elapsed u64)] (-> void)
+  (set! (.count meter) (+ (.count meter) 1))
+  (set! (.total meter) (+ (.total meter) elapsed))
+  (when (> elapsed (.worst meter)) (set! (.worst meter) elapsed)))
+
+;;; Start again, because frames are now drawn another way.
+(defn reset! [] (-> void)
+  (store! (times) (zeroed Times)))
+
+(defn describe! [(out (ptr u8)) (at i64) (label (slice u8)) (meter (ptr Meter))] (-> i64)
+  (let [average (/ (.total meter) (.count meter))
+        named (display/append-text! out at label)
+        middle (display/append-number! out named (cast i64 average))
+        next (display/append-text! out middle " us average, ")
+        last (display/append-number! out next (cast i64 (.worst meter)))]
+    (display/append-text! out last " us worst")))
+
+;;; One line about all frames since reset!. The GPU's time ends when the CPU
+;;; notices that the frame is finished.
+(defn report [] (-> (slice u8))
+  (let [state (times)
+        out (cast (ptr u8) (primitive/alloc-static (array u8 160)))
+        cpu (cast (ptr Meter) (field state cpu))
+        gpu (cast (ptr Meter) (field state gpu))]
+    (if (= (.count cpu) 0)
+        "No frames drawn"
+        (let [(mut end) (display/append-number! out 0 (cast i64 (.count cpu)))]
+          (set! end (describe! out end " frames: CPU " cpu))
+          (when (> (.count gpu) 0) (set! end (describe! out end ", GPU " gpu)))
+          (slice::new out end)))))
+
+;;; The CPU's whole work for a frame: recording it, and drawing it or handing it
+;;; to the GPU.
+(defn cpu! [(elapsed u64)] (-> void)
+  (let [state (times)]
+    (add! (cast (ptr Meter) (field state cpu)) elapsed)
+    (when (and (not (.reported state)) (= (.count (.cpu state)) REPORT-AFTER))
+      (set! (.reported state) true)
+      (debug/note! (report)))))
+
+(defn gpu! [(elapsed u64)] (-> void)
+  (add! (cast (ptr Meter) (field (times) gpu)) elapsed))

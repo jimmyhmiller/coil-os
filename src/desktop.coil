@@ -6,6 +6,7 @@
 (import "amd-cube" :as native-cube)
 (import "canvas" :as canvas)
 (import "display" :as display)
+(import "frame-times" :as frame-times)
 (import "input" :as input)
 (import "ps2" :as ps2)
 (import "usb-input" :as wired)
@@ -391,11 +392,15 @@
 (defn show-frame! [(desktop (ptr Desktop))] (-> bool)
   (set! (.stale desktop) false)
   (while (not (canvas/frame-ready?)) (do))
-  (record-frame! desktop)
-  (let [accelerated (canvas/accelerated?)]
-    (or (canvas/finish!)
-        (and accelerated (not (canvas/accelerated?))
-             (do (record-frame! desktop) (canvas/finish!))))))
+  (let [start (clock/microseconds)]
+    (record-frame! desktop)
+    (let [accelerated (canvas/accelerated?)
+          shown
+            (or (canvas/finish!)
+                (and accelerated (not (canvas/accelerated?))
+                     (do (record-frame! desktop) (canvas/finish!))))]
+      (frame-times/cpu! (- (clock/microseconds) start))
+      shown)))
 
 ; Something other than the pointer changed, so redraw every layer.
 (defn render! [(desktop (ptr Desktop))] (-> bool)
@@ -680,10 +685,11 @@
     (mark-all-stale!)
     (let [start (clock/microseconds)]
       (record-frame! desktop)
-      (when (not (canvas/accelerated?)) (canvas/run-list!))
+      ; With the GPU, the CPU's work ends when it has handed the frame over.
+      (if (canvas/accelerated?) (canvas/finish!) (do (canvas/run-list!) true))
       (let [drawn (- (clock/microseconds) start)]
-        (if (canvas/accelerated?) (canvas/finish!) (display/flip!))
-        (display/describe-timing (if (canvas/accelerated?) "GPU drawing, record "
+        (when (not (canvas/accelerated?)) (do (display/flip!) (do)))
+        (display/describe-timing (if (canvas/accelerated?) "GPU drawing, CPU "
                                      "CPU drawing, draw ")
                                  drawn (not (canvas/accelerated?)))))))
 
