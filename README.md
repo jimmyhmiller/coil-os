@@ -148,10 +148,15 @@ A failed pairing prints the step that stopped it. The pointer updates once per
 redraw; `frame` times one. QEMU's default Bochs display redraws far more slowly
 than a UEFI framebuffer, so judge pointer motion on the latter.
 
-On the Framework, frames are drawn to a hidden framebuffer and shown at the
-monitor's next refresh, so at most one frame is drawn per refresh. If the display
-controller is not in the expected state, the desktop keeps drawing to the UEFI
-framebuffer and the F1 log says why. F3 pauses and resumes the Radeon cube.
+On the Framework, the Radeon draws the whole desktop. `src/canvas.coil` records
+fills, text and images, and the compute shader in `src/gfx_paint_kernel.coil` and
+`tools/shaders/paint.ll` runs them. Each window is a layer in GPU memory that is
+drawn only when it changes; a frame just places the layers. Frames go to a hidden
+framebuffer and are shown at the monitor's next refresh. The CPU does not wait.
+
+At startup the GPU draws a test picture that must match the CPU's exactly. If that
+or any later frame fails, the CPU takes over and the F1 log says why. QEMU always
+uses the CPU, with the same drawing rules. F3 pauses and resumes the cube.
 
 To test with the real adapter in QEMU on the Framework, add
 `-device qemu-xhci,id=bt -device usb-host,bus=bt.0,vendorid=0x0e8d,productid=0x0717`.
