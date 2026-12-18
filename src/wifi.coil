@@ -16,6 +16,10 @@
 (const KEY-FILE-BYTES 76)
 (const TURN-US (: 1000 u64))
 (const RETRY-MS (: 10000 u64))
+(const QUICK-RETRY-MS (: 500 u64))
+; An access point sends its first message at once and repeats it each second. It
+; sends none if it missed the card's acknowledgement while joining.
+(const HANDSHAKE-MS (: 4000 u64))
 (const EAPOL (: 0x888e u16))
 
 (defstruct Wifi
@@ -26,6 +30,7 @@
    (key (array u8 32))
    (retry-at u64)
    (association u32)          ; the one that supplicant belongs to
+   (handshake-until u64)
    (replied bool)
    (installed bool)
    (explained bool)           ; the screen already says why this attempt ended
@@ -98,6 +103,7 @@
         (mut element) (zeroed (array u8 64))
         count (driver/element! (cast (ptr u8) (mut element)) 64)]
     (set! (.association wifi) (.association status))
+    (set! (.handshake-until wifi) (clock/deadline HANDSHAKE-MS))
     (set! (.replied wifi) false)
     (set! (.installed wifi) false)
     (driver/random! (cast (ptr u8) (mut random)) 32)
@@ -184,6 +190,12 @@
       (when (and (>= now driver/ASSOCIATED) (<= now driver/CONNECTED)
                  (!= (.association status) (.association wifi)))
         (begin-handshake! status))
+      (when (and (= now driver/ASSOCIATED) (not (.explained wifi))
+                 (clock/expired? (.handshake-until wifi)))
+        (set! (.retry-at wifi) (clock/deadline QUICK-RETRY-MS))
+        (give-up! (if (.replied wifi)
+                      "Wi-Fi handshake did not finish"
+                      "Wi-Fi handshake did not start")))
       (when (and (= now driver/READY) (.has-key wifi) (clock/expired? (.retry-at wifi)))
         ; Anything still queued is from an earlier connection.
         (let [(mut bytes) 0]
