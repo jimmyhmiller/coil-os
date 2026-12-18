@@ -13,7 +13,7 @@
 (import "physical-memory" :as memory)
 (import "dma-cache" :as cache)
 
-(export probe! probe-result! ProbeResult Scratch memory-window release-window! scratch-available? retain-scratch! pre-stop-rlc verify-mapping-search! verify-staging!)
+(export probe! probe-result! ProbeResult Scratch memory-window release-window! reserve-display-vram! scratch-available? retain-scratch! pre-stop-rlc verify-mapping-search! verify-staging!)
 
 ; Linux AMDGPU_MAX_USEC_TIMEOUT for the PSP ring control mailbox.
 (const MAILBOX-TIMEOUT-US (: 100000 u32))
@@ -106,6 +106,9 @@
 (defn trusted-vram [] (-> (ptr vram/Range))
   (primitive/alloc-static vram/Range))
 
+(defn display-vram [] (-> (ptr vram/Range))
+  (primitive/alloc-static vram/Range))
+
 (defn find-device-vram [(aperture vram/Aperture) (excluded (slice vram/Range))
                          (bytes u64) (alignment u64) (start u64)] (-> (Option vram/Range))
   (block :result
@@ -138,6 +141,7 @@
             excluded (: [scanout
                     (vram/Range :offset 0 :size 4096)
                     (vram/Range :offset (- (.size aperture) tail) :size tail)
+                    (load (display-vram))
                     (vram/Range :offset (- (.gpu scratch) (.gpu-start aperture)) :size scratch-size)]
                     (slice vram/Range))]
         (match (find-device-vram aperture excluded bytes 0x100000 0)
@@ -148,6 +152,29 @@
               (Some [buffer]
                 (if (memory/device-reservation? (.physical buffer) bytes)
                     (do (store! (trusted-vram) range) (Some buffer))
+                    (None)))))))))
+
+; A second framebuffer, kept for as long as the system runs.
+(defn reserve-display-vram! [(aperture vram/Aperture) (scanout vram/Range)
+                             (reserved u64) (scratch Scratch) (scratch-size u64) (bytes u64)]
+  (-> (Option vram/Buffer))
+  (if (or (>= (vram/protected-tail reserved) (.size aperture)) (!= (.size (display-vram)) 0))
+      (None)
+      (let [tail (vram/protected-tail reserved)
+            excluded (: [scanout
+                    (vram/Range :offset 0 :size 4096)
+                    (vram/Range :offset (- (.size aperture) tail) :size tail)
+                    (load (trusted-vram))
+                    (vram/Range :offset (- (.gpu scratch) (.gpu-start aperture)) :size scratch-size)]
+                    (slice vram/Range))]
+        (match (find-device-vram aperture excluded bytes 0x10000 0)
+          (None [] (None))
+          (Some [range]
+            (match (vram/buffer-addresses aperture (.offset range) bytes)
+              (None [] (None))
+              (Some [buffer]
+                (if (memory/device-reservation? (.physical buffer) bytes)
+                    (do (store! (display-vram) range) (Some buffer))
                     (None)))))))))
 
 (defn aligned-memory-window [(aperture vram/Aperture) (scanout vram/Range)
@@ -161,7 +188,8 @@
           excluded (: [scanout
                       (vram/Range :offset 0 :size (if (= (.gpu-start aperture) 0) 4096 0))
                       (vram/Range :offset (- (.size aperture) tail) :size tail)
-                      (load (trusted-vram))]
+                      (load (trusted-vram))
+                      (load (display-vram))]
                      (slice vram/Range))
           (mut next) (: 0 u64)]
       (while (< next (.size aperture))
@@ -173,7 +201,7 @@
                   kind (cpu-page-kind physical)
                   candidate (next-mapping-candidate physical bytes kind)]
               (when (= candidate 0)
-                (let [cpu (if (= kind 1) physical (mapping/map-framebuffer! physical (/ bytes 4096)))]
+                (let [cpu (if (= kind 1) physical (mapping/map! physical (/ bytes 4096) 0))]
                   (return-from :result
                     (if (= cpu 0) (None) (Some (Scratch :gpu gpu :physical physical :cpu cpu))))))
               (set! next (- candidate (.physical-start aperture))))))))

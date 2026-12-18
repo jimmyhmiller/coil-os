@@ -1,5 +1,6 @@
 (module display)
 (import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
 (import "linux-bochs" :as bochs)
 (import "linux-cirrus" :as cirrus)
 (import "physical-memory" :as memory)
@@ -22,7 +23,14 @@
         pitch
         pixel-color
         flip!
-        fill!)
+        fill!
+        scanout-stride
+        SWAP-WAITING
+        SWAP-DONE
+        SWAP-FAILED
+        enable-swap!
+        frame-ready?
+        verify-swap!)
 
 ; The desktop layout needs at least this much room. The QEMU Bochs and Cirrus
 ; drivers run at exactly this size. A firmware framebuffer uses its full mode.
@@ -101,12 +109,31 @@
 
 ; Frames are composed in RAM, then changed pixels are copied to the scanout.
 (defstruct GopSurface
-  [(pixels (ptr u32))
-   (stride i64)
+  [(stride i64)
    (layout PixelLayout)
    (scanout Scanout)
-   (composed (ptr u32))
-   (presented (ptr u32))])
+   (composed (ptr u32))])
+
+; Device memory, and a RAM copy of what it holds. Reading device memory is slow.
+(defstruct Framebuffer [(pixels (ptr u32)) (contents (ptr u32)) (known bool)])
+
+(defn framebuffer [(n i64)] (-> (ptr Framebuffer))
+  (index (cast (ptr Framebuffer) (primitive/alloc-static (array Framebuffer 2))) n))
+
+; A u32, because it is returned through a C function pointer.
+(const SWAP-WAITING (: 0 u32))
+(const SWAP-DONE (: 1 u32))
+(const SWAP-FAILED (: 2 u32))
+
+; While active, frames are drawn to the hidden framebuffer and then shown.
+(defstruct Swap
+  [(active bool)
+   (hidden i64)
+   (show (fnptr (cc/NativeCc::C) [u32] bool))
+   (poll (fnptr (cc/NativeCc::C) [] u32))])
+
+(defn swap [] (-> (ptr Swap))
+  (primitive/alloc-static Swap))
 
 (defstruct Size [(width i64) (height i64)])
 
@@ -131,22 +158,112 @@
         (bochs/initialize!) (do (store! (backend) (Backend::Bochs)) true)
         :else false))
 
-(defn gop-presented? [] (-> (ptr bool))
-  (primitive/alloc-static bool))
-
-(defn present-gop! [(surface GopSurface)] (-> void)
-  (let [columns (width)
-        initialized (load (gop-presented?))]
-    (for [y (range 0 (height))]
-      (let [source (index (.composed surface) (* y columns))
-            previous (index (.presented surface) (* y columns))
-            destination (index (.pixels surface) (* y (.stride surface)))]
+; Copy the pixels that differ from what the framebuffer already holds.
+(defn update-framebuffer! [(target (ptr Framebuffer)) (source (ptr u32))
+                           (columns i64) (rows i64) (stride i64)] (-> void)
+  (let [known (.known target)]
+    (for [y (range 0 rows)]
+      (let [from (index source (* y columns))
+            contents (index (.contents target) (* y columns))
+            destination (index (.pixels target) (* y stride))]
         (for [x (range 0 columns)]
-          (let [color (load (index source x))]
-            (when (or (not initialized) (!= color (load (index previous x))))
+          (let [color (load (index from x))]
+            (when (or (not known) (!= color (load (index contents x))))
               (primitive/volatile-store! (index destination x) color)
-              (store! (index previous x) color))))))
-    (store! (gop-presented?) true)))
+              (store! (index contents x) color))))))
+    (set! (.known target) true)))
+
+; The swap driver has put framebuffer 0 back on screen.
+(defn stop-swapping! [] (-> void)
+  (set! (.active (swap)) false)
+  (set! (.known (framebuffer 0)) false))
+
+; False while the hidden framebuffer is still being shown.
+(defn frame-ready? [] (-> bool)
+  (if (not (.active (swap)))
+      true
+      (let [progress (call-ptr (.poll (swap)))]
+        (when (= progress SWAP-FAILED) (stop-swapping!))
+        (!= progress SWAP-WAITING))))
+
+(defn present! [(source (ptr u32)) (columns i64) (rows i64) (stride i64)] (-> void)
+  ; The driver reports a failure if a swap takes too long.
+  (while (not (frame-ready?)) (do))
+  (let [swapping (.active (swap))
+        hidden (if swapping (.hidden (swap)) 0)]
+    (update-framebuffer! (framebuffer hidden) source columns rows stride)
+    (when swapping
+      (if (call-ptr (.show (swap)) (cast u32 hidden))
+          (set! (.hidden (swap)) (- 1 hidden))
+          (do
+            (stop-swapping!)
+            (update-framebuffer! (framebuffer 0) source columns rows stride))))))
+
+(defn scanout-stride [] (-> i64)
+  (match (load (backend))
+    (Gop [surface] (.stride surface))
+    (_ (width))))
+
+(defn enable-swap! [(pixels (ptr u32)) (show (fnptr (cc/NativeCc::C) [u32] bool))
+                    (poll (fnptr (cc/NativeCc::C) [] u32))] (-> bool)
+  (let [bytes (cast u64 (* (width) (height) 4))
+        contents (allocate-frame! (/ (+ bytes 4095) 4096))]
+    (if (= contents 0)
+        false
+        (do
+          (store! (framebuffer 1)
+                  (Framebuffer :pixels pixels :contents (cast (ptr u32) contents) :known false))
+          (store! (swap) (Swap :active true :hidden 1 :show show :poll poll))
+          true))))
+
+(defstruct SwapFixture [(shown u32) (progress u32)])
+
+(defn swap-fixture [] (-> (ptr SwapFixture))
+  (primitive/alloc-static SwapFixture))
+
+(defn fixture-show! :cc (cc/NativeCc::C) [(buffer u32)] (-> bool)
+  (set! (.shown (swap-fixture)) buffer)
+  true)
+
+(defn fixture-poll! :cc (cc/NativeCc::C) [] (-> u32)
+  (let [progress (.progress (swap-fixture))]
+    ; The driver shows framebuffer 0 again before it reports a failure.
+    (when (= progress SWAP-FAILED) (set! (.shown (swap-fixture)) 0))
+    progress))
+
+; Each frame must be complete in the framebuffer it ends up in, including
+; changes that were last drawn to the other one.
+(defn verify-swap! [] (-> bool)
+  (let [saved (load (swap))
+        first (load (framebuffer 0))
+        second (load (framebuffer 1))
+        memory (cast (ptr u32) (primitive/alloc-static (array u32 48)))
+        source (cast (ptr u32) (primitive/alloc-static (array u32 6)))
+        fixture (swap-fixture)
+        (mut valid) true]
+    (for [i (range 0 48)] (store! (index memory i) 0xffffffff))
+    (store! (framebuffer 0)
+            (Framebuffer :pixels memory :contents (index memory 16) :known false))
+    (store! (framebuffer 1)
+            (Framebuffer :pixels (index memory 8) :contents (index memory 24) :known false))
+    (store! (swap) (Swap :active true :hidden 1 :show (fnptr-of fixture-show!) :poll (fnptr-of fixture-poll!)))
+    (store! fixture (SwapFixture :shown 0 :progress SWAP-DONE))
+    (for [frame (range 0 7)]
+      (when (= frame 5) (set! (.progress fixture) SWAP-FAILED))
+      (for [i (range 0 6)]
+        (store! (index source i) (cast u32 (if (= i (% frame 6)) (+ 100 frame) i))))
+      (present! source 3 2 4)
+      (let [shown (.pixels (framebuffer (cast i64 (.shown fixture))))]
+        (when (!= (.shown fixture) (if (< frame 5) (cast u32 (- 1 (% frame 2))) 0))
+          (set! valid false))
+        (for [i (range 0 6)]
+          (when (!= (load (index shown (+ (* (/ i 3) 4) (% i 3)))) (load (index source i)))
+            (set! valid false)))))
+    (set! valid (and valid (not (.active (swap)))))
+    (store! (swap) saved)
+    (store! (framebuffer 0) first)
+    (store! (framebuffer 1) second)
+    valid))
 
 ; Returns 0 unless every page is writable through the firmware's identity map.
 (defn allocate-frame! [(pages u64)] (-> u64)
@@ -176,15 +293,16 @@
         (when (= presented 0)
           (memory/release! composed)
           (return-from :result false))
-        (store! (gop-presented?) false)
+        (let [first (framebuffer 0)]
+          (set! (.pixels first) pixels)
+          (set! (.contents first) (cast (ptr u32) presented))
+          (set! (.known first) false))
         (set-size! (cast i64 columns) (cast i64 rows))
         (store! (backend)
-                (Backend::Gop (GopSurface :pixels pixels
-                                          :stride (cast i64 stride)
+                (Backend::Gop (GopSurface :stride (cast i64 stride)
                                           :layout layout
                                           :scanout (Scanout :address physical :bytes capacity)
-                                          :composed (cast (ptr u32) composed)
-                                          :presented (cast (ptr u32) presented))))
+                                          :composed (cast (ptr u32) composed))))
         true))))
 
 (defn gop-scanout [] (-> (Option Scanout))
@@ -238,7 +356,7 @@
 (defn flip! [] (-> bool)
   (match (load (backend))
     (Unavailable [] false)
-    (Gop [surface] (do (present-gop! surface) true))
+    (Gop [surface] (do (present! (.composed surface) (width) (height) (.stride surface)) true))
     (Bochs [] (bochs/flip!))
     (Cirrus [] (cirrus/flip!))))
 

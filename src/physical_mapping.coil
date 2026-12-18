@@ -387,8 +387,8 @@
         0
         (map-window! physical 1 (cast u8 (>> (paging/pat) (* cache 8))) false false))))
 
-; For previously unmapped device memory. Some firmware leaves the x86
-; PAT at its reset values, which contain UC but no write-combining entry.
+; For pixels only: the CPU may reorder and merge these writes. Uses uncached
+; memory when the PAT has no write-combining entry.
 (defn map-framebuffer! [(physical u64) (pages u64)] (-> u64)
   (map! physical pages (framebuffer-cache-type (paging/pat))))
 

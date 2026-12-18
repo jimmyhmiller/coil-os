@@ -293,10 +293,12 @@
           (when (xhci/service-ports!) (desktop/refresh!))
           (when (desktop/take-pairing-request!) (setup-bluetooth! dma))
           (desktop/poll!)
-          (when (or (desktop/take-native-rotation!) (native-gfx/frame-due?))
+          (when (desktop/take-native-rotation!)
+            (desktop/show-native-paused! (native-gfx/toggle-rotation!)))
+          (when (native-gfx/frame-due?)
             (let [status (native-gfx/redraw!)]
               (if (= status "")
-                  (desktop/refresh!)
+                  (desktop/invalidate!)
                   (do
                     (debug/note! status)
                     (desktop/show-native-status! status))))))
@@ -440,6 +442,9 @@
                   (serial/text! (if (display/verify-gop-layout!)
                                     "UEFI GOP mask decoding verified\n"
                                     "UEFI GOP mask decoding failed\n"))
+                  (serial/text! (if (display/verify-swap!)
+                                    "Display swap frames verified\n"
+                                    "Display swap frames failed\n"))
                   (serial/text! (if (pci/verify-resizable-bar!)
                                     "PCI Resizable BAR decode verified\n"
                                     "PCI Resizable BAR decode failed\n"))

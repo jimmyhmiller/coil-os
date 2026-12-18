@@ -13,6 +13,7 @@
 
 (export start!
         refresh!
+        invalidate!
         input-ready?
         poll!
         toggle!
@@ -24,6 +25,7 @@
         show-radeon-diagnostics!
         show-collector-status!
         take-native-rotation!
+        show-native-paused!
         take-pairing-request!
         offer-pairing!
         start-cube!
@@ -55,6 +57,8 @@
    (length i64)
    (native-cube u64)
    (native-rotation bool)
+   (native-paused bool)
+   (stale bool)
    (pairing-requested bool)
    (pairing-available bool)
    (native-status (slice u8))
@@ -291,7 +295,7 @@
       (label! pixels side 22 "RADEON 3D" 0x00e5eee9)
       (native-cube! pixels (.native-cube desktop) side (cube-y desktop))
       (when (= (.native-status desktop) "")
-        (label! pixels side 256 "F3 ROTATE" 0x00e5eee9)))
+        (label! pixels side 256 (if (.native-paused desktop) "F3 RESUME" "F3 PAUSE") 0x00e5eee9)))
     (when (.gpu-visible desktop)
       (label! pixels (- width 208) 22 "VIRGL 3D" 0x00e5eee9)
       (if (.gpu-image desktop)
@@ -407,7 +411,14 @@
     (display/flip!)))
 
 (defn render! [(desktop (ptr Desktop))] (-> bool)
+  (set! (.stale desktop) false)
   (if (.diagnostics desktop) (render-diagnostics! desktop) (render-desktop! desktop)))
+
+; Draw at most one frame per display refresh. Input that arrives while the
+; last frame is waiting to be shown is drawn together in the next one.
+(defn render-when-ready! [(desktop (ptr Desktop)) (changed bool)] (-> void)
+  (when changed (set! (.stale desktop) true))
+  (when (and (.stale desktop) (display/frame-ready?)) (render! desktop)))
 
 (defn show-pairing-passkey! :cc (cc/NativeCc::C) [(passkey u32)] (-> void)
   (let [desktop (state)]
@@ -440,6 +451,10 @@
 (defn refresh! [] (-> void)
   (let [desktop (state)]
     (when (.active desktop) (render! desktop))))
+
+; Redraw at the next poll.
+(defn invalidate! [] (-> void)
+  (set! (.stale (state)) true))
 
 (defn input-ready? [] (-> bool)
   (.input-ready (state)))
@@ -577,7 +592,7 @@
     (when (.active desktop)
       (let [bluetooth (drain-queued-input! desktop)
             wired (poll-wired-input! desktop)]
-        (when (or bluetooth wired) (render! desktop))))))
+        (render-when-ready! desktop (or bluetooth wired))))))
 
 (defn poll! [] (-> void)
   (let [desktop (state)]
@@ -600,9 +615,9 @@
                 (set! (.next-frame desktop) (clock/deadline 40))
                 (set! changed true))
               (set! (.gpu-animated desktop) false)))
-        (when (or changed (and (.diagnostics desktop)
-                               (!= (.diagnostic-revision desktop) (debug/revision))))
-          (render! desktop))))))
+        (render-when-ready! desktop
+          (or changed (and (.diagnostics desktop)
+                           (!= (.diagnostic-revision desktop) (debug/revision)))))))))
 
 (defn show-collector-status! [(message (slice u8))] (-> void)
   (let [desktop (state)]
@@ -654,6 +669,10 @@
         pending (.native-rotation desktop)]
     (set! (.native-rotation desktop) false)
     pending))
+
+(defn show-native-paused! [(paused bool)] (-> void)
+  (set! (.native-paused (state)) paused)
+  (invalidate!))
 
 (defn show-gpu! [(color u32)] (-> void)
   (let [desktop (state)]

@@ -8,6 +8,7 @@
 (import "amd-mes" :as mes)
 (import "amd-pm4" :as pm4)
 (import "amd-psp-device" :as psp-device)
+(import "amd-scanout" :as scanout)
 (import "amd-smu" :as smu)
 (import "amd-vm-hub" :as hub)
 (import "amd-vram" :as vram)
@@ -17,7 +18,7 @@
 (import "dma-cache" :as cache)
 
 (export test-ring! verified-cube firmware-diagnostic! wait-firmware! wake! enable-imu! verify-frame-copy! verify-fault-message!
-        redraw! frame-due? retains-window?)
+        redraw! frame-due? toggle-rotation! retains-window?)
 
 (const GFX-RING-BYTES (: 32768 u64))
 ; Keep CPU producer writes off the GPU's consumer and completion cache lines.
@@ -26,7 +27,7 @@
 ; Linux AMDGPU_MAX_USEC_TIMEOUT for command processor and VM register waits.
 (const GPU-TIMEOUT-US (: 100000 u32))
 
-(defstruct CubeQueue [(available bool) (phase u32) (next-frame u64) (completed-turn bool) (registers cp/Registers) (packets pm4/Ring)
+(defstruct CubeQueue [(available bool) (paused bool) (phase u32) (next-frame u64) (completed-turn bool) (registers cp/Registers) (packets pm4/Ring)
                       (memory-hub hub/Registers) (graphics-hub hub/Registers)
                       (program-cpu u64) (program-gpu u64) (frame-cpu u64) (frame-gpu u64)
                       (fence-cpu u64) (fence-gpu u64)])
@@ -35,7 +36,14 @@
   (primitive/alloc-static CubeQueue))
 
 (defn retains-window? [(address u64)] (-> bool)
-  (= address (cast u64 (.window (.registers (cube-queue))))))
+  (or (= address (cast u64 (.window (.registers (cube-queue)))))
+      (scanout/retains-window? address)))
+
+; Returns true if the cube is now paused.
+(defn toggle-rotation! [] (-> bool)
+  (let [queue (cube-queue)]
+    (set! (.paused queue) (not (.paused queue)))
+    (.paused queue)))
 
 (defn cube-address [] (-> (ptr u64))
   (primitive/alloc-static u64))
@@ -75,7 +83,7 @@
 
 (defn frame-due? [] (-> bool)
   (let [queue (cube-queue)]
-    (and (.available queue) (clock/expired? (.next-frame queue)))))
+    (and (.available queue) (not (.paused queue)) (clock/expired? (.next-frame queue)))))
 
 (defn redraw! [] (-> (slice u8))
   (let [queue (cube-queue)
@@ -330,7 +338,7 @@
           (when frame-ready
             (publish-cube! (+ cpu frame))
             (store! (cube-queue)
-              (CubeQueue :available true :phase 0 :next-frame (clock/deadline 40) :completed-turn false :registers registers :packets compute-packets
+              (CubeQueue :available true :paused false :phase 0 :next-frame (clock/deadline 40) :completed-turn false :registers registers :packets compute-packets
                          :memory-hub memory-hub :graphics-hub graphics-hub
                          :program-cpu (+ cpu offset 8192) :program-gpu (+ gpu offset 8192)
                          :frame-cpu (+ cpu frame) :frame-gpu (+ gpu frame)
@@ -408,7 +416,7 @@
               aperture (match (vram/read-aperture mmio words table vram-bytes)
                          (None [] (return-from :result "Native Radeon VRAM aperture unavailable"))
                          (Some [r] r))
-              scanout (match (gfx/preserve-scanout aperture bar bar-size)
+              front (match (gfx/preserve-scanout aperture bar bar-size)
                         (None [] (return-from :result "Native Radeon needs a known GOP reservation"))
                         (Some [r] r))
               reserved-size (match reserved
@@ -419,9 +427,12 @@
                           (Some [r] r))
               bytes (+ GFX-RING-BYTES 8192 mes/WORK-BYTES 4096
                         (if render (+ 4096 cube/OUTPUT-BYTES) 0))
-              memory (match (psp-device/memory-window aperture scanout reserved-size (+ (.table-bytes placement) 4096))
+              memory (match (psp-device/memory-window aperture front reserved-size (+ (.table-bytes placement) 4096))
                        (None [] (return-from :result "Native Radeon writable VRAM unavailable"))
                        (Some [r] r))]
           (let [status (initialize-and-test! mmio words cp mmhub gfxhub hdp table doorbells aperture placement memory bytes scratch render)]
+            (when render
+              (debug/note! (scanout/start! mmio words table hdp aperture front reserved-size
+                                           memory (+ (.table-bytes placement) 4096))))
             (psp-device/release-window! memory)
             status))))))

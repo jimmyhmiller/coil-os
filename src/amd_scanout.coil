@@ -1,0 +1,156 @@
+(module amd-scanout)
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "clock" :as clock)
+(import "display" :as display)
+(import "bluetooth-debug" :as debug)
+(import "amd-discovery" :as discovery)
+(import "amd-vm-hub" :as hub)
+(import "amd-vram" :as vram)
+(import "amd-psp-device" :as psp-device)
+(import "physical-mapping" :as mapping)
+
+(export start! retains-window?)
+
+; Show one of two framebuffers, changing between them at vertical blank.
+; UEFI has already set the mode, so only the surface address is written.
+; Register offsets are from Linux v6.12 dcn_3_5_1_offset.h, segment 2.
+(const PIPE-COUNT 4)
+(const PIPE-STRIDE (: 0xdc u64))
+(const FB-BASE (: 0x475 u64))
+(const FB-TOP (: 0x476 u64))
+(const TILING (: 0x5e7 u64))
+(const CONTROL (: 0x5f3 u64))
+(const PITCH (: 0x607 u64))
+(const ADDRESS (: 0x60a u64))
+(const ADDRESS-HIGH (: 0x60b u64))
+(const FLIP-CONTROL (: 0x61b u64))
+(const EARLIEST-IN-USE (: 0x624 u64))
+(const EARLIEST-IN-USE-HIGH (: 0x625 u64))
+(const LAST-REGISTER (: 0x8b9 u64))
+
+(const FLIP-IMMEDIATE (: 2 u32))
+(const FLIP-PENDING (: 0x100 u32))
+
+(defstruct Scanout
+  [(active bool)
+   (window (ptr u32))
+   (pipe u64)
+   (hdp hub/HdpRegisters)
+   (surfaces (array u64 2))
+   (requested u64)  ; 0 until the first swap
+   (deadline u64)])
+
+(defn state [] (-> (ptr Scanout))
+  (primitive/alloc-static Scanout))
+
+(defn retains-window? [(address u64)] (-> bool)
+  (and (.active (state)) (= address (cast u64 (.window (state))))))
+
+(defn read [(window (ptr u32)) (register u64)] (-> u32)
+  (primitive/volatile-load u32 (index window (cast i64 register))))
+
+(defn write! [(window (ptr u32)) (register u64) (value u32)] (-> void)
+  (primitive/volatile-store! (index window (cast i64 register)) value))
+
+(defn read-address [(window (ptr u32)) (low u64) (high u64)] (-> u64)
+  (| (<< (cast u64 (& (read window high) 0xffff)) 32) (cast u64 (read window low))))
+
+(defn surface [(scanout (ptr Scanout)) (n i64)] (-> (ptr u64))
+  (index (cast (ptr u64) (field scanout surfaces)) n))
+
+; Hardware latches both halves when the low half is written.
+(defn request! [(scanout (ptr Scanout)) (address u64)] (-> void)
+  (let [window (.window scanout)
+        pipe (.pipe scanout)]
+    (write! window (+ pipe ADDRESS-HIGH) (cast u32 (>> address 32)))
+    (write! window (+ pipe ADDRESS) (cast u32 (& address 0xffffffff)))
+    (set! (.requested scanout) address)
+    (set! (.deadline scanout) (clock/deadline 100))))
+
+(defn stop! [(reason (slice u8))] (-> void)
+  (let [scanout (state)]
+    (request! scanout (load (surface scanout 0)))
+    (debug/note! reason)))
+
+(defn show! :cc (cc/NativeCc::C) [(buffer u32)] (-> bool)
+  (let [scanout (state)]
+    (if (hub/flush-hdp! (.window scanout) (.hdp scanout))
+        (do (request! scanout (load (surface scanout (cast i64 buffer)))) true)
+        (do (stop! "Display swap stopped: framebuffer flush failed") false))))
+
+(defn poll! :cc (cc/NativeCc::C) [] (-> u32)
+  (let [scanout (state)
+        window (.window scanout)
+        pipe (.pipe scanout)]
+    (cond (= (.requested scanout) 0) display/SWAP-DONE
+          (and (= (& (read window (+ pipe FLIP-CONTROL)) FLIP-PENDING) 0)
+               (= (read-address window (+ pipe EARLIEST-IN-USE) (+ pipe EARLIEST-IN-USE-HIGH))
+                  (.requested scanout)))
+            display/SWAP-DONE
+          (clock/expired? (.deadline scanout))
+            (do (stop! "Display swap stopped: no vertical blank in 100 ms") display/SWAP-FAILED)
+          :else display/SWAP-WAITING)))
+
+; Find the one running pipe that reads the firmware's linear framebuffer.
+(defn find-pipe [(window (ptr u32)) (base u64) (address u64) (stride i64)] (-> (Option u64))
+  (block :result
+    (let [(mut found) (: 0 u64)
+          (mut count) 0]
+      (for [i (range 0 PIPE-COUNT)]
+        (let [pipe (+ base (* (cast u64 i) PIPE-STRIDE))]
+          (when (and (= (& (read window (+ pipe CONTROL)) 1) 0)
+                     (= (read-address window (+ pipe ADDRESS) (+ pipe ADDRESS-HIGH)) address))
+            (when (or (!= (& (read window (+ pipe TILING)) 0x1f) 0)
+                      (!= (cast i64 (+ (& (read window (+ pipe PITCH)) 0x3fff) 1)) stride))
+              (return-from :result (None)))
+            (set! found pipe)
+            (set! count (+ count 1)))))
+      (if (= count 1) (Some found) (None)))))
+
+; Returns what happened. Any refusal leaves the firmware's framebuffer shown.
+(defn start! [(window (ptr u32)) (words u64) (table (slice u8)) (hdp hub/HdpRegisters)
+              (aperture vram/Aperture) (front vram/Range) (reserved u64)
+              (scratch psp-device/Scratch) (scratch-size u64)] (-> (slice u8))
+  (block :result
+    (let [scanout (state)]
+      (when (.active scanout) (return-from :result "Display swap already running"))
+      (let [ip (match (discovery/find-ip table 0 271 0)
+                 (None [] (return-from :result "Display swap unavailable: no display controller"))
+                 (Some [ip] ip))
+            _ (when (not (and (= (.major ip) 3) (= (.minor ip) 5) (= (.revision ip) 1)))
+                (return-from :result "Display swap unavailable: unsupported display controller"))
+            base (match (discovery/register-base ip 2)
+                   (None [] (return-from :result "Display swap unavailable: no register base"))
+                   (Some [base] base))
+            _ (when (or (<= words LAST-REGISTER) (>= base (- words LAST-REGISTER)))
+                (return-from :result "Display swap unavailable: registers outside the BAR"))
+            address (+ (.gpu-start aperture) (.offset front))
+            pipe (match (find-pipe window base address (display/scanout-stride))
+                   (None [] (return-from :result "Display swap unavailable: framebuffer not found on one linear pipe"))
+                   (Some [pipe] pipe))
+            bytes (& (+ (cast u64 (* (display/scanout-stride) (display/height) 4)) 4095)
+                     0xfffffffffffff000)
+            second (match (psp-device/reserve-display-vram! aperture front reserved scratch scratch-size bytes)
+                     (None [] (return-from :result "Display swap unavailable: no room for a second framebuffer"))
+                     (Some [buffer] buffer))
+            low (<< (cast u64 (& (read window (+ base FB-BASE)) 0xffffff)) 24)
+            high (<< (+ (cast u64 (& (read window (+ base FB-TOP)) 0xffffff)) 1) 24)
+            _ (when (or (< (.gpu second) low) (> (+ (.gpu second) bytes) high))
+                (return-from :result "Display swap unavailable: second framebuffer outside display memory"))
+            pixels (mapping/map-framebuffer! (.physical second) (/ bytes 4096))]
+        (when (= pixels 0)
+          (return-from :result "Display swap unavailable: second framebuffer not mapped"))
+        (set! (.window scanout) window)
+        (set! (.pipe scanout) pipe)
+        (set! (.hdp scanout) hdp)
+        (store! (surface scanout 0) address)
+        (store! (surface scanout 1) (.gpu second))
+        (set! (.requested scanout) 0)
+        (write! window (+ pipe FLIP-CONTROL)
+                (& (read window (+ pipe FLIP-CONTROL)) (^ FLIP-IMMEDIATE 0xffffffff)))
+        (when (not (display/enable-swap! (cast (ptr u32) pixels) (fnptr-of show!) (fnptr-of poll!)))
+          (mapping/unmap! pixels)
+          (return-from :result "Display swap unavailable: no memory for a second frame"))
+        (set! (.active scanout) true)
+        "Display swaps at vertical blank"))))

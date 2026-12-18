@@ -2,7 +2,7 @@
 (import "coil.primitive" :as primitive)
 (import "coil.cc" :as cc)
 
-(export identity-mapped? writable-identity? executable? identity-cache-index mapped? cr3 cr4 invalidate! flush! set-root! pat FRAME-MASK)
+(export identity-mapped? writable-identity? executable? identity-cache-index mapped? cr3 cr4 invalidate! flush! set-root! pat enable-write-combining! FRAME-MASK)
 
 (const FRAME-MASK (: 0x000ffffffffff000 u64))
 
@@ -91,3 +91,29 @@
                           0x48
                           0x09
                           0xd0))
+
+(defcc write-msr :params [rdx] :clobber [rax rcx rdx] :lower (cc/Lowering::Shim))
+
+(defn set-pat! :cc write-msr :inline (Always) [(value u64)] (-> void)
+  (primitive/machine-code (X86_64)
+                          0x89
+                          0xd0  ; mov eax, edx
+                          0x48
+                          0xc1
+                          0xea
+                          0x20  ; shr rdx, 32
+                          0xb9
+                          0x77
+                          0x02
+                          0x00
+                          0x00  ; mov ecx, 0x277
+                          0x0f
+                          0x30))  ; wrmsr
+
+; At reset, PAT entry 5 repeats entry 1 (write-through). Make it
+; write-combining. Entries 4 to 7 need the PAT bit, which UEFI leaves clear,
+; so no existing mapping changes. Leave any other layout alone.
+(defn enable-write-combining! [] (-> void)
+  (when (= (pat) 0x0007040600070406)
+    (set-pat! 0x0007010600070406)
+    (flush!)))
