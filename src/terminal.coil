@@ -260,6 +260,17 @@
   (let [(mut device) (zeroed pci/Address)]
     (pci/find-device! 0x15881022 (mut device))))
 
+(defn decimal! [(value u64)] (-> void)
+  (when (>= value 10) (decimal! (/ value 10)))
+  (serial/write! (cast u8 (+ 48 (% value 10)))))
+
+(defn frame-time! [] (-> void)
+  (let [start (clock/microseconds)]
+    (for [i (range 0 20)] (desktop/refresh!))
+    (serial/text! "Average redraw: ")
+    (decimal! (/ (- (clock/microseconds) start) 20))
+    (serial/text! " us\n")))
+
 (defn connect-bluetooth! [(dma u64) (peer u64)] (-> void)
   (let [status (xhci/probe-bluetooth-peer! (+ dma 28672) peer)]
     (serial/text! status)
@@ -346,7 +357,8 @@
       (amd-wait/install! (fnptr-of poll-during-radeon!)))
     (when (and timed interactive
                (= (btusb/firmware-status) "MT7925 firmware image validated"))
-      (desktop/offer-pairing!))
+      (desktop/offer-pairing!)
+      (desktop/refresh!))
     (when (or native-radeon framework)
       (debug/record! (display/description))
       (desktop/refresh!))
@@ -379,7 +391,7 @@
           (net/print-ip! (net/gateway-ip network))
           (serial/text! "\n"))
         (serial/text! "Network initialization failed.\n"))
-    (serial/text! "Commands: help, gpu, gpu3d, triangle, cube, usb, xhci, xhci-bt, xhci-bt-usb, xhci-key, bt-firmware, bt-crypto, bt-connect, bt-secure, bt-passkey, bt-classic, bt-setup, radeon, radeon-psp, radeon-firmware, radeon-ring, radeon-cube, radeon-shader, gfx11, gfx11-firmware, psp13, pci-bars, paging, pages, mappings, net, dns HOST, get HOST\n")
+    (serial/text! "Commands: help, gpu, gpu3d, triangle, cube, usb, frame, xhci, xhci-bt, xhci-bt-usb, xhci-key, bt-firmware, bt-crypto, bt-connect, bt-secure, bt-passkey, bt-classic, bt-setup, radeon, radeon-psp, radeon-firmware, radeon-ring, radeon-cube, radeon-shader, gfx11, gfx11-firmware, psp13, pci-bars, paging, pages, mappings, net, dns HOST, get HOST\n")
     (loop (serial/text! "coil> ")
       (let [length (read-line! buffer dma)
             command (slice::new buffer length)]
@@ -480,6 +492,7 @@
               (= command "bt-firmware")
                 (do (serial/text! (btusb/firmware-status)) (serial/text! "\n"))
               (= command "usb") (wired/print!)
+              (= command "frame") (if timed (frame-time!) (serial/text! "ACPI timer unavailable\n"))
               (= command "xhci-key")
                 (do
                   (serial/text! (if timed
@@ -532,7 +545,7 @@
                   (serial/text! "\n"))
               (= command "") (do)
               (= command "help")
-                (serial/text! "gpu       Change the display palette\ngpu3d     Run a VirGL clear and verify GPU readback\ntriangle  Draw and verify a shaded 3D triangle\ncube      Start the rotating 3D cube\nusb       List the USB hubs and input devices in use\nxhci      Test the first xHCI controller\nxhci-bt   Configure the Framework Bluetooth USB device\nxhci-key  Verify a USB keyboard A report\nbt-firmware  Validate the embedded MediaTek firmware image\nbt-secure TYPE ADDRESS  Connect an LE HID device with ephemeral pairing\nbt-passkey TYPE ADDRESS  Pair by typing a code on an LE keyboard\nbt-classic 0 ADDRESS  Pair a Classic HID keyboard\nbt-setup  Discover the Framework's Bluetooth keyboard and mouse\nradeon    Check the Strix Halo PCI function and VBIOS\nnet       Show network status\ndns HOST  Resolve an IPv4 address\nget HOST  Fetch / over HTTP\n")
+                (serial/text! "gpu       Change the display palette\ngpu3d     Run a VirGL clear and verify GPU readback\ntriangle  Draw and verify a shaded 3D triangle\ncube      Start the rotating 3D cube\nusb       List the USB hubs and input devices in use\nframe     Time one redraw of the whole screen\nxhci      Test the first xHCI controller\nxhci-bt   Configure the Framework Bluetooth USB device\nxhci-key  Verify a USB keyboard A report\nbt-firmware  Validate the embedded MediaTek firmware image\nbt-secure TYPE ADDRESS  Connect an LE HID device with ephemeral pairing\nbt-passkey TYPE ADDRESS  Pair by typing a code on an LE keyboard\nbt-classic 0 ADDRESS  Pair a Classic HID keyboard\nbt-setup  Discover the Framework's Bluetooth keyboard and mouse\nradeon    Check the Strix Halo PCI function and VBIOS\nnet       Show network status\ndns HOST  Resolve an IPv4 address\nget HOST  Fetch / over HTTP\n")
               (= command "gpu")
                 (if (and display-ready (desktop/toggle!))
                     (serial/text! "Display palette changed.\n")

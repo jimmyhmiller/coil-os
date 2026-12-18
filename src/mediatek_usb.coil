@@ -723,9 +723,76 @@
                     (when (> complete 0) (return-from :result (cast u32 complete))))))))))
     0))
 
-(defn receive-acl! [(rings (ptr Rings)) (slot u32)
-                    (endpoint (ptr TransferEndpoint)) (bytes u64) (handle u32)] (-> u32)
-  (receive-acl-until! rings slot endpoint bytes handle (clock/deadline 500)))
+(defn send-att! [(rings (ptr Rings))
+                 (slot u32)
+                 (endpoint (ptr TransferEndpoint))
+                 (bytes u64)
+                 (handle u32)
+                 (length u32)] (-> bool)
+  (write32! bytes (| (<< (+ length 4) 16) handle))
+  (write32! (+ bytes 4) (| 0x00040000 length))
+  (= (transfer-data! rings slot endpoint bytes (+ length 8) false) (+ length 8)))
+
+(defn send-signal! [(rings (ptr Rings)) (slot u32) (endpoint (ptr TransferEndpoint))
+                    (bytes u64) (handle u32) (length u32)] (-> bool)
+  (write32! bytes (| (<< (+ length 4) 16) handle))
+  (write32! (+ bytes 4) (| 0x00050000 length))
+  (= (transfer-data! rings slot endpoint bytes (+ length 8) false) (+ length 8)))
+
+; Answer what an LE peripheral may send without being asked. Coil OS serves no
+; attributes on this link, but an unanswered request stops the peripheral from
+; sending another. Returns false for replies and notifications.
+(defn answer-peer! [(rings (ptr Rings)) (slot u32) (acl-out (ptr TransferEndpoint))
+                    (bytes u64) (handle u32) (packet (slice u8))] (-> bool)
+  (block :result
+    (let [request (le/channel-pdu packet handle 4)
+          signal (le/channel-pdu packet handle 5)
+          opcode (if (> (len request) 0) (get request 0) (: 0 u8))]
+      (when (= opcode 0x1d)
+        (store-byte! bytes 8 0x1e)
+        (send-att! rings slot acl-out bytes handle 1)
+        (return-from :result true))
+      ; Requests have even opcodes. Commands set bit six and want no reply.
+      (when (and (!= opcode 0) (= (& opcode 1) 0))
+        (when (= (& opcode 0x40) 0)
+          (if (= opcode 2)
+              (do
+                (write32! (+ bytes 8) 0x00001703)
+                (send-att! rings slot acl-out bytes handle 3))
+              (let [first (if (>= (len request) 3) (le/word request 1) 0)
+                    search (or (= opcode 4) (= opcode 6) (= opcode 8) (= opcode 0x10))]
+                (store-byte! bytes 8 1)
+                (store-byte! bytes 9 opcode)
+                (store-byte! bytes 10 (cast u8 first))
+                (store-byte! bytes 11 (cast u8 (>> first 8)))
+                ; Attribute Not Found ends a search. Otherwise, Not Supported.
+                (store-byte! bytes 12 (if search 0x0a 6))
+                (send-att! rings slot acl-out bytes handle 5))))
+        (return-from :result true))
+      ; Keep the connection parameters chosen when the link was created.
+      (when (> (len signal) 0)
+        (when (and (>= (len signal) 4) (= (get signal 0) 0x12))
+          (write32! (+ bytes 8) (| 0x00020013 (<< (cast u32 (get signal 1)) 8)))
+          (store-byte! bytes 12 1)
+          (store-byte! bytes 13 0)
+          (send-signal! rings slot acl-out bytes handle 6))
+        (return-from :result true))
+      ; A Security Request needs nothing more once the link is encrypted.
+      (> (len (le/channel-pdu packet handle 6)) 0))))
+
+; Wait for an attribute reply or notification, answering the peer meanwhile.
+(defn receive-att! [(rings (ptr Rings)) (slot u32)
+                    (endpoint (ptr TransferEndpoint)) (acl-out (ptr TransferEndpoint))
+                    (bytes u64) (handle u32)] (-> u32)
+  (block :result
+    (let [end (clock/deadline 2000)]
+      (while (not (clock/expired? end))
+        (let [length (receive-acl-until! rings slot endpoint bytes handle end)
+              packet (slice::new (cast (ptr u8) (+ bytes 1024)) (cast i64 length))]
+          (when (or (= length 0)
+                    (not (answer-peer! rings slot acl-out (+ bytes 3072) handle packet)))
+            (return-from :result length)))))
+    0))
 
 (defn read-report-map! [(rings (ptr Rings))
                         (slot u32)
@@ -751,7 +818,7 @@
             (when (!= (transfer-data! rings slot acl-out bytes total false)
                       total)
               (return-from :result (zeroed (slice u8))))
-            (let [length (receive-acl! rings slot acl-in bytes handle)]
+            (let [length (receive-att! rings slot acl-in acl-out bytes handle)]
               (match (le/report-map-page (slice::new (cast (ptr u8) reply)
                                                      (cast i64 length))
                                          handle
@@ -773,16 +840,6 @@
                               (slice::new (cast (ptr u8) map) (cast i64 offset))))))))))
         (zeroed (slice u8)))))
 
-(defn send-att! [(rings (ptr Rings))
-                 (slot u32)
-                 (endpoint (ptr TransferEndpoint))
-                 (bytes u64)
-                 (handle u32)
-                 (length u32)] (-> bool)
-  (write32! bytes (| (<< (+ length 4) 16) handle))
-  (write32! (+ bytes 4) (| 0x00040000 length))
-  (= (transfer-data! rings slot endpoint bytes (+ length 8) false) (+ length 8)))
-
 (defn find-descriptor! [(rings (ptr Rings))
                   (slot u32)
                   (acl-in (ptr TransferEndpoint))
@@ -800,7 +857,7 @@
         (store-byte! bytes 12 (cast u8 (>> last 8)))
         (when (not (send-att! rings slot acl-out bytes handle 5))
           (return-from :result 0))
-        (let [length (receive-acl! rings slot acl-in bytes handle)
+        (let [length (receive-att! rings slot acl-in acl-out bytes handle)
               next
                 (le/descriptor-step (slice::new (cast (ptr u8) reply)
                                           (cast i64 length))
@@ -1002,7 +1059,11 @@
             count (acl/receive-fragment! (field peer acl) handle
                                          (slice::new (cast (ptr u8) fragment) (cast i64 length))
                                          packet 512)]
-        (when (> count 0)
+        (when (and (> count 0)
+                   (or (.classic peer)
+                       (not (answer-peer! rings (.slot link) (field link outgoing)
+                                          (+ (.stream link) 2048) handle
+                                          (slice::new packet count)))))
           (let [frame (slice::new packet count)
                 report (if (.classic peer)
                            (classic/boot-keyboard-report frame handle (.value peer))
@@ -1137,7 +1198,7 @@
     (when (not (send-att! rings slot acl-out bytes handle 5))
       (return-from :result (SubscriptionFailed)))
     (for [i (range 0 9)]
-      (let [length (receive-acl! rings slot acl-in bytes handle)
+      (let [length (receive-att! rings slot acl-in acl-out bytes handle)
             packet (slice::new (cast (ptr u8) (+ bytes 1024)) (cast i64 length))
             pdu (le/channel-pdu packet handle 4)]
         (when (le/write-ok? packet handle) (return-from :result (Subscribed)))
@@ -1153,7 +1214,7 @@
                        (bytes u64) (handle u32) (attribute u32)] (-> (slice u8))
   (write32! (+ bytes 8) (| 10 (<< attribute 8)))
   (if (send-att! rings slot acl-out bytes handle 3)
-      (let [length (receive-acl! rings slot acl-in bytes handle)]
+      (let [length (receive-att! rings slot acl-in acl-out bytes handle)]
         (le/read-response (slice::new (cast (ptr u8) (+ bytes 1024)) (cast i64 length)) handle))
       (zeroed (slice u8))))
 
@@ -1227,7 +1288,7 @@
               "Bluetooth HID endpoint limits exceeded")))
       (let [(mut keys) (zeroed keyboard/State)]
         (for [i (range 0 8)]
-          (let [length (receive-acl! rings slot acl-in bytes handle)]
+          (let [length (receive-att! rings slot acl-in acl-out bytes handle)]
             (when (= length 0) (break))
             (let [report
                     (le/notification (slice::new (cast (ptr u8) reply)
@@ -1263,7 +1324,7 @@
           (write32! (+ bytes 12) (| 0x00280300 (>> last 8)))
           (when (!= (transfer-data! rings slot acl-out bytes 15 false) 15)
             (return-from :result "Bluetooth HID characteristic request failed"))
-          (let [length (receive-acl! rings slot acl-in bytes handle)
+          (let [length (receive-att! rings slot acl-in acl-out bytes handle)
                 next
                   (le/hid-characteristic-step! (slice::new (cast (ptr u8) reply)
                                                            (cast i64 length))
@@ -1274,21 +1335,24 @@
             (when (= next 0)
               (return-from :result "Bluetooth HID characteristics unavailable"))
             (set! cursor next)))
+        ; A boot mouse report holds only the low byte of each axis, which wraps
+        ; during fast movement. Prefer the peer's own report format for a mouse.
         (let [kind (le/boot-input-kind found require-mouse)
-              boot-result
-                (if (!= kind 0)
-                    (try-boot-report! rings slot acl-in acl-out bytes handle found events persistent (= kind 2))
-                    "Bluetooth LE HID has no supported input characteristic")]
-          (if (or (adopted? handle) (= (.report-map found) 0) (= (.report-count found) 0))
-              boot-result
-              (let [descriptor (read-report-map! rings slot acl-in acl-out bytes handle (.report-map found))]
-                (cond (not (hid/input-descriptor? descriptor))
-                        "Bluetooth LE HID Report Map unavailable"
-                      (and persistent (try-report-pointer! rings slot acl-in acl-out bytes handle
-                                                          (mut found) events descriptor))
-                        "Bluetooth report-mode mouse connected to desktop"
-                      :else
-                        "Bluetooth LE HID Report Map read; no supported report subscribed")))))))
+              reports (and persistent (!= kind 1)
+                           (!= (.report-map found) 0) (!= (.report-count found) 0))
+              descriptor (if reports
+                             (read-report-map! rings slot acl-in acl-out bytes handle (.report-map found))
+                             (zeroed (slice u8)))
+              readable (and reports (hid/input-descriptor? descriptor))]
+          (cond (and readable
+                     (try-report-pointer! rings slot acl-in acl-out bytes handle
+                                          (mut found) events descriptor))
+                  "Bluetooth report-mode mouse connected to desktop"
+                (!= kind 0)
+                  (try-boot-report! rings slot acl-in acl-out bytes handle found events persistent (= kind 2))
+                readable "Bluetooth LE HID Report Map read; no supported report subscribed"
+                reports "Bluetooth LE HID Report Map unavailable"
+                :else "Bluetooth LE HID has no supported input characteristic")))))
 
 (defn discover-hid! [(rings (ptr Rings))
                      (slot u32)
@@ -1309,7 +1373,7 @@
         (write32! (+ bytes 12) 0x002800ff)
         (when (!= (transfer-data! rings slot acl-out bytes 15 false) 15)
           (return-from :result "Bluetooth HID discovery request failed"))
-        (let [length (receive-acl! rings slot acl-in bytes handle)
+        (let [length (receive-att! rings slot acl-in acl-out bytes handle)
               next
                 (le/hid-service-step (slice::new (cast (ptr u8) reply)
                                                  (cast i64 length))
@@ -1354,25 +1418,43 @@
   (write32! (+ bytes 4) (| 0x00060000 length))
   (= (transfer-data! rings slot endpoint bytes (+ length 8) false) (+ length 8)))
 
+; Wait for one pairing message. Other traffic can arrive at any point, as can
+; a Security Request, which the pairing already in progress satisfies.
 (defn read-smp-until! [(rings (ptr Rings)) (slot u32) (endpoint (ptr TransferEndpoint))
-                       (bytes u64) (handle u32) (opcode u8) (length i64) (end u64)]
+                       (acl-out (ptr TransferEndpoint)) (bytes u64) (handle u32)
+                       (opcode u8) (length i64) (end u64)]
   (-> (slice u8))
   (block :result
-    (for [attempt (range 0 2)]
+    (while (not (clock/expired? end))
       (let [count (receive-acl-until! rings slot endpoint bytes handle end)
-            pdu (le/channel-pdu (dma-view (+ bytes 1024) (cast i64 count)) handle 6)]
-        (when (and (= (len pdu) length) (= (get pdu 0) opcode))
-          (return-from :result (slice::new (index (slice::data pdu) 1) (- length 1))))
-        ; A peripheral can send Security Request just before our Pairing
-        ; Request arrives. The Pairing Response still controls association.
-        (when (not (and (= opcode 2) (= (len pdu) 2) (= (get pdu 0) 0x0b)))
-          (break))))
+            packet (dma-view (+ bytes 1024) (cast i64 count))
+            pdu (le/channel-pdu packet handle 6)]
+        (when (= count 0) (break))
+        (cond (= (len pdu) 0)
+                (do (answer-peer! rings slot acl-out (+ bytes 3072) handle packet) (do))
+              (and (= (len pdu) length) (= (get pdu 0) opcode))
+                (return-from :result (slice::new (index (slice::data pdu) 1) (- length 1)))
+              (!= (get pdu 0) 0x0b)
+                (do
+                  (serial/text! "Bluetooth pairing message ")
+                  (serial/hex! (get pdu 0))
+                  (when (and (= (get pdu 0) 5) (= (len pdu) 2))
+                    (serial/text! ", reason ")
+                    (serial/hex! (get pdu 1)))
+                  (serial/text! " arrived instead of ")
+                  (serial/hex! opcode)
+                  (serial/text! "\n")
+                  (return-from :result (zeroed (slice u8)))))))
+    (serial/text! "Bluetooth pairing message ")
+    (serial/hex! opcode)
+    (serial/text! " did not arrive\n")
     (zeroed (slice u8))))
 
 (defn read-smp! [(rings (ptr Rings)) (slot u32) (endpoint (ptr TransferEndpoint))
-                 (bytes u64) (handle u32) (opcode u8) (length i64)]
+                 (acl-out (ptr TransferEndpoint)) (bytes u64) (handle u32)
+                 (opcode u8) (length i64)]
   (-> (slice u8))
-  (read-smp-until! rings slot endpoint bytes handle opcode length (clock/deadline 500)))
+  (read-smp-until! rings slot endpoint acl-out bytes handle opcode length (clock/deadline 2000)))
 
 (defn random-bytes! [(rings (ptr Rings)) (slot u32) (control (ptr ControlRing))
                       (events (ptr TransferEndpoint)) (bytes u64)
@@ -1386,6 +1468,13 @@
                     (dma-view (+ bytes 518) 8) 0 8))
     true))
 
+; Pairing reports one overall failure. Record which step it came from.
+(defn pairing-stopped! [(reason (slice u8))] (-> bool)
+  (serial/text! reason)
+  (serial/text! "\n")
+  (debug/record! reason)
+  false)
+
 (defn enable-encryption! [(rings (ptr Rings)) (slot u32) (control (ptr ControlRing))
                           (events (ptr TransferEndpoint)) (bytes u64)
                           (handle u32) (ltk (slice u8))] (-> bool)
@@ -1395,17 +1484,21 @@
     (for [i (range 5 15)] (store-byte! bytes i 0))
     (reverse-bytes! (+ bytes 15) ltk)
     (when (not (hci-command! rings slot control events bytes 0x2019 28))
-      (return-from :result false))
-    (let [event (+ bytes 512)]
-      (for [i (range 0 16)]
-        (when (not (hci-event! rings slot events event))
-          (return-from :result false))
+      (return-from :result (pairing-stopped! "Bluetooth encryption command rejected")))
+    (let [event (+ bytes 512)
+          end (clock/deadline 5000)]
+      (while (hci-event-until! rings slot events event end)
         (when (and (or (and (= (byte-at event 0) 8) (= (byte-at event 1) 4))
                        (and (= (byte-at event 0) 0x59) (= (byte-at event 1) 5)))
                    (= (| (byte-at event 3) (<< (byte-at event 4) 8)) handle))
           (return-from :result
-            (and (= (byte-at event 2) 0) (= (byte-at event 5) 1))))))
-    false))
+            (or (and (= (byte-at event 2) 0) (= (byte-at event 5) 1))
+                (pairing-stopped! "Bluetooth peer refused encryption"))))
+        (when (and (= (byte-at event 0) 5)
+                   (= (| (byte-at event 3) (<< (byte-at event 4) 8)) handle))
+          (return-from :result
+            (pairing-stopped! "Bluetooth peer disconnected during encryption")))))
+    (pairing-stopped! "Bluetooth encryption did not start")))
 
 (defn display-passkey! [(passkey u32)] (-> void)
   (serial/text! "Type the Bluetooth passkey on the keyboard and press Enter: ")
@@ -1441,14 +1534,14 @@
         (reverse-bytes! (+ bytes 9) (dma-view check 16))
         (when (not (send-smp! rings slot acl-out bytes handle 17))
           (return-from :result false)))
-      (let [commitment (read-smp-until! rings slot acl-in bytes handle 3 17 (clock/deadline wait-ms))]
+      (let [commitment (read-smp-until! rings slot acl-in acl-out bytes handle 3 17 (clock/deadline wait-ms))]
         (when (!= (len commitment) 16) (return-from :result false))
         (reverse-bytes! confirm commitment))
       (store-byte! bytes 8 4)
       (reverse-bytes! (+ bytes 9) (dma-view na 16))
       (when (not (send-smp! rings slot acl-out bytes handle 17))
         (return-from :result false))
-      (let [random (read-smp! rings slot acl-in bytes handle 4 17)]
+      (let [random (read-smp! rings slot acl-in acl-out bytes handle 4 17)]
         (when (!= (len random) 16) (return-from :result false))
         (reverse-bytes! nb random))
       (and (f4! rings slot control events bytes v u (dma-view nb 16) z check)
@@ -1462,7 +1555,7 @@
   (block :result
     (for [round (range 0 20)]
       (let [z (cast u8 (| (>> passkey (cast u32 round)) 0x80))
-            wait-ms (if (= round 0) (: 30000 u64) (: 500 u64))]
+            wait-ms (if (= round 0) (: 30000 u64) (: 2000 u64))]
         (when (not (and (random-bytes! rings slot control events bytes na 2)
                         (confirm-round! rings slot control events acl-in acl-out bytes handle
                                         local-key remote-key na nb confirm check
@@ -1519,7 +1612,7 @@
                       (> (byte-at event 8) 0)
                       (hci-command! rings slot control events bytes 0x1009 0)
                       (= (byte-at event 1) 10)))
-        (return-from :result false))
+        (return-from :result (pairing-stopped! "Bluetooth controller cannot carry pairing messages")))
       (store-byte! local-address 0 0)
       (reverse-bytes! (+ local-address 1) (dma-view (+ event 6) 6))
       (store-byte! remote-address 0 (cast u8 (& (>> peer 48) 1)))
@@ -1527,7 +1620,7 @@
         (store-byte! remote-address (+ i 1) (cast u8 (>> peer (cast u64 (* (- 5 i) 8))))))
       (when (not (and (random-bytes! rings slot control events bytes private 4)
                       (p256/public-key! (dma-view private 32) (cast (ptr u8) local-key))))
-        (return-from :result false))
+        (return-from :result (pairing-stopped! "Bluetooth pairing key generation failed")))
       (let [request (if keyboard-pairing
                         (: [1 0 0 12 16 0 0] (slice u8))
                         (: [1 3 0 8 16 0 0] (slice u8)))]
@@ -1536,8 +1629,8 @@
         (store! (index local-io 0) (cast u8 (byte-at bytes 11)))
         (store! (index local-io 2) (cast u8 (byte-at bytes 9))))
       (when (not (send-smp! rings slot acl-out bytes handle 7))
-        (return-from :result false))
-      (let [response (read-smp! rings slot acl-in bytes handle 2 7)]
+        (return-from :result (pairing-stopped! "Bluetooth pairing request was not sent")))
+      (let [response (read-smp! rings slot acl-in acl-out bytes handle 2 7)]
         (when (and bond-request (= (len response) 6))
           (set! bonded (= (& (get response 2) 3) 1)))
         (when (not (and (= (len response) 6)
@@ -1553,15 +1646,15 @@
           (store-byte! bytes 8 5)
           (store-byte! bytes 9 3)
           (send-smp! rings slot acl-out bytes handle 2)
-          (return-from :result false))
+          (return-from :result (pairing-stopped! "Bluetooth peer offered unsupported pairing options")))
         (for [i (range 0 3)]
           (primitive/volatile-store! (index io i) (get response (- 2 i)))))
       (store-byte! bytes 8 0x0c)
       (reverse-bytes! (+ bytes 9) (dma-view local-key 32))
       (reverse-bytes! (+ bytes 41) (dma-view (+ local-key 32) 32))
       (when (not (send-smp! rings slot acl-out bytes handle 65))
-        (return-from :result false))
-      (let [key (read-smp! rings slot acl-in bytes handle 0x0c 65)]
+        (return-from :result (pairing-stopped! "Bluetooth public key was not sent")))
+      (let [key (read-smp! rings slot acl-in acl-out bytes handle 0x0c 65)]
         (when (!= (len key) 64) (return-from :result false))
         (reverse-bytes! remote-key (slice::new (slice::data key) 32))
         (reverse-bytes! (+ remote-key 32) (slice::new (index (slice::data key) 32) 32))
@@ -1569,7 +1662,7 @@
                   (not (p256/shared-secret! (dma-view remote-key 64)
                                             (dma-view private 32)
                                             (cast (ptr u8) shared))))
-          (return-from :result false)))
+          (return-from :result (pairing-stopped! "Bluetooth peer sent an invalid public key"))))
       (for [i (range 0 16)] (store-byte! r i 0))
       (let [verified
               (if keyboard-pairing
@@ -1584,22 +1677,22 @@
                       accepted))
                   (and (random-bytes! rings slot control events bytes na 2)
                        (confirm-round! rings slot control events acl-in acl-out bytes handle
-                                       local-key remote-key na nb confirm check 0 500)))]
+                                       local-key remote-key na nb confirm check 0 2000)))]
         (when (not verified)
           (store-byte! bytes 8 5)
           (store-byte! bytes 9 4)
           (send-smp! rings slot acl-out bytes handle 2)
-          (return-from :result false)))
+          (return-from :result (pairing-stopped! "Bluetooth pairing confirmation failed"))))
       (let [a (dma-view local-address 7) b (dma-view remote-address 7)
             n1 (dma-view na 16) n2 (dma-view nb 16) mac (dma-view keys 16)]
         (when (not (and (f5! rings slot control events bytes (dma-view shared 32) n1 n2 a b keys)
                         (f6! rings slot control events bytes mac n1 n2 (dma-view r 16) (slice::new local-io 3) a b check)))
-          (return-from :result false))
+          (return-from :result (pairing-stopped! "Bluetooth pairing key derivation failed")))
         (store-byte! bytes 8 0x0d)
         (reverse-bytes! (+ bytes 9) (dma-view check 16))
         (when (not (send-smp! rings slot acl-out bytes handle 17))
-          (return-from :result false))
-        (let [remote-check (read-smp! rings slot acl-in bytes handle 0x0d 17)]
+          (return-from :result (pairing-stopped! "Bluetooth pairing check was not sent")))
+        (let [remote-check (read-smp! rings slot acl-in acl-out bytes handle 0x0d 17)]
           (when (!= (len remote-check) 16) (return-from :result false))
           (reverse-bytes! confirm remote-check))
         (when (not (and (f6! rings slot control events bytes mac n2 n1 (dma-view r 16) (slice::new io 3) b a check)
@@ -1607,7 +1700,7 @@
           (store-byte! bytes 8 5)
           (store-byte! bytes 9 0x0b)
           (send-smp! rings slot acl-out bytes handle 2)
-          (return-from :result false))
+          (return-from :result (pairing-stopped! "Bluetooth peer pairing check did not match")))
         (let [ltk (dma-view (+ keys 16) 16)
               encrypted (enable-encryption! rings slot control events bytes handle ltk)]
           (when (and encrypted bonded)
@@ -1958,22 +2051,10 @@
                   (when (< reports 8) (set! reports (+ reports 1))))))))))
     false))
 
-(defn read-mtu! [(rings (ptr Rings)) (slot u32) (endpoint (ptr TransferEndpoint))
-                  (bytes u64) (handle u32) (encrypted bool)] (-> u32)
-  (block :result
-    (let [end (clock/deadline 500)]
-      (for [attempt (range 0 2)]
-        (let [length (receive-acl-until! rings slot endpoint bytes handle end)
-              packet (dma-view (+ bytes 1024) (cast i64 length))
-              mtu (le/mtu-response packet handle)]
-          (when (!= mtu 0) (return-from :result mtu))
-          ; A queued peripheral Security Request can precede the ATT reply
-          ; when a bonded central has already enabled encryption.
-          (let [smp (le/channel-pdu packet handle 6)]
-            (when (not (and encrypted (= (len smp) 2) (= (get smp 0) 0x0b)
-                          (= (& (get smp 1) 4) 0)))
-              (break))))))
-    0))
+(defn read-mtu! [(rings (ptr Rings)) (slot u32) (acl-in (ptr TransferEndpoint))
+                  (acl-out (ptr TransferEndpoint)) (bytes u64) (handle u32)] (-> u32)
+  (let [length (receive-att! rings slot acl-in acl-out bytes handle)]
+    (le/mtu-response (dma-view (+ bytes 1024) (cast i64 length)) handle)))
 
 (defn connect-att! [(rings (ptr Rings))
                     (slot u32)
@@ -1997,7 +2078,8 @@
     (for [i (range 0 6)]
       (store-byte! bytes (+ i 9) (cast u8 (>> peer (cast u64 (* i 8))))))
     (store-byte! bytes 15 0)
-    (write32! (+ bytes 16) 0x00280018)
+    ; Seven and a half to fifteen milliseconds keeps a pointer smooth.
+    (write32! (+ bytes 16) 0x000c0006)
     (write32! (+ bytes 20) 0x01900000)
     (write32! (+ bytes 24) 0)
     (when (not (hci-command! rings slot control events bytes 0x200d 25))
@@ -2023,7 +2105,7 @@
                         (write32! (+ bytes 8) 0x00001702)
                         (let [written (transfer-data! rings slot acl-out bytes 11 false)
                               mtu (if (= written 11)
-                                      (read-mtu! rings slot acl-in bytes handle encrypted)
+                                      (read-mtu! rings slot acl-in acl-out bytes handle)
                                       (: 0 u32))]
                           (if (> mtu 0)
                               (discover-hid! rings slot acl-in acl-out bytes handle events secure
@@ -2163,7 +2245,7 @@
       (store-byte! bytes 4 1)
       (when (not (discovery-command! rings link 0x200c 2))
         (return-from :result 0))
-      (let [end (clock/deadline milliseconds)]
+      (let [(mut end) (clock/deadline milliseconds)]
         (while (not (clock/expired? end))
           (when (not (read-owned-event! rings link event end true)) (break))
           (let [candidate (le/matching-peer (dma-view event (+ (cast i64 (byte-at event 1)) 2))
@@ -2171,6 +2253,8 @@
             (cond (= candidate le/AMBIGUOUS-PEER) (set! ambiguous true)
                   (!= candidate 0)
                     (do
+                      ; Listen a little longer for a second match, then go on.
+                      (when (= peer 0) (set! end (clock/deadline 1500)))
                       (when (and (!= peer 0) (!= peer candidate)) (set! ambiguous true))
                       (set! peer candidate))))))
       (store-byte! bytes 3 0)
@@ -2207,7 +2291,9 @@
 (defn setup-pairing! [(rings (ptr Rings)) (link (ptr HidLink)) (mouse-only bool)]
   (-> (slice u8))
   (let [(mut keyboard-status) "Magic Keyboard was not found"
-        (mut mouse-status) "MX Master 3S was not found"]
+        (mut mouse-status) (if (= (& (input-kind) 2) 0)
+                               "MX Master 3S was not found"
+                               "Bluetooth mouse is already connected")]
     (when (and (not mouse-only) (= (& (input-kind) 1) 0))
       (input/show-passkey! input/SEARCH-KEYBOARD)
       (serial/text! "Searching for Magic Keyboard in pairing mode\n")

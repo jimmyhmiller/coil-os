@@ -4,7 +4,7 @@
 (import "pci" :as pci)
 (import "acpi" :as acpi)
 
-(export initialize! ready? calibrate! deadline deadline-us expired? delay-us! nonce timer-port)
+(export initialize! ready? calibrate! deadline deadline-us expired? delay-us! microseconds nonce timer-port)
 
 (defn cycles [] (-> u64)
   (primitive/machine-code (X86_64)
@@ -78,6 +78,12 @@
   (when (and (> microseconds 0) (ready?))
     (let [end (deadline-us microseconds)]
       (while (not (expired? end)) (do)))))
+
+; Time since an arbitrary start. Use it only for differences.
+(defn microseconds [] (-> u64)
+  (let [ticks (monotonic-ticks!)
+        rate (frequency)]
+    (+ (* (/ ticks rate) 1000000) (/ (* (% ticks rate) 1000000) rate))))
 
 (defn nonce [] (-> u32)
   (cast u32 (cycles)))
